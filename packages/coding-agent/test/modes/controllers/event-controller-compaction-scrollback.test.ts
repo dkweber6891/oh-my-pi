@@ -1,12 +1,14 @@
 /**
- * Both compaction paths (`auto_compaction_end` and manual `/compact`) rebuild the transcript
- * whether or not `display.collapseCompacted` is on; otherwise each compaction re-emits the
- * whole transcript over native scrollback (#12140).
+ * When `display.collapseCompacted` is off (the default), both compaction paths append the
+ * summary divider in place without wiping scrollback or replaying the welcome banner; when
+ * collapsing is enabled, both fall back to rebuilding the transcript (#12140).
  */
 import { describe, expect, it, vi } from "bun:test";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { compactionLabel } from "@oh-my-pi/pi-coding-agent/session/compaction/labels";
 import { setCompactionPresentation } from "@oh-my-pi/pi-coding-agent/session/compaction/presentation";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -21,7 +23,7 @@ describe.each([false, true])("compaction scrollback pairing (collapseCompacted=%
 		await Settings.init({ inMemory: true, overrides: { "display.collapseCompacted": collapseCompacted } });
 	}
 
-	it("rebuilds the transcript at auto_compaction_end", async () => {
+	it("appends inline or rebuilds at auto_compaction_end per collapseCompacted", async () => {
 		await initSettings();
 		const ctx = createInteractiveModeContext();
 		const controller = new EventController(ctx);
@@ -33,7 +35,8 @@ describe.each([false, true])("compaction scrollback pairing (collapseCompacted=%
 			willRetry: false,
 		});
 		controller.dispose();
-		expect(ctx.rebuildChatFromMessages).toHaveBeenCalledTimes(1);
+		expect(ctx.appendCompactionDivider).toHaveBeenCalledTimes(1);
+		expect(ctx.rebuildChatFromMessages).toHaveBeenCalledTimes(collapseCompacted ? 1 : 0);
 		expect(ctx.statusLine.refresh).toHaveBeenCalled();
 	});
 
@@ -88,8 +91,9 @@ describe.each([false, true])("compaction scrollback pairing (collapseCompacted=%
 		controller.dispose();
 	});
 
-	it("rebuilds the transcript after /compact", async () => {
+	it("appends inline or rebuilds after /compact per collapseCompacted", async () => {
 		await initSettings();
+		const replayHistory = vi.fn();
 		const ctx = createInteractiveModeContext({
 			session: { compact: vi.fn(async () => ({ summary: "s", firstKeptEntryId: "e", tokensBefore: 1 })) },
 			eventController: {
@@ -97,6 +101,7 @@ describe.each([false, true])("compaction scrollback pairing (collapseCompacted=%
 				setManualCompactionSpec: () => {},
 				clearManualCompactionSpec: () => {},
 			},
+			shell: { host: { replayHistory } } as unknown as InteractiveModeContext["shell"],
 		});
 		await new CommandController(ctx).executeCompaction();
 		expect(ctx.showWorking).toHaveBeenCalledWith(
@@ -104,6 +109,47 @@ describe.each([false, true])("compaction scrollback pairing (collapseCompacted=%
 			expect.objectContaining({ label: expect.stringMatching(/Compacting…$/) }),
 		);
 		expect(ctx.working).toBeUndefined();
-		expect(ctx.rebuildChatFromMessages).toHaveBeenCalledTimes(1);
+		expect(ctx.appendCompactionDivider).toHaveBeenCalledTimes(1);
+		expect(ctx.rebuildChatFromMessages).toHaveBeenCalledTimes(collapseCompacted ? 1 : 0);
+		expect(replayHistory).toHaveBeenCalledTimes(collapseCompacted ? 1 : 0);
+	});
+});
+
+describe("overflow auto-compaction error banner dismissal", () => {
+	it("clears the pinned overflow error banner when overflow compaction starts", async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
+		const ctx = createInteractiveModeContext();
+		const controller = new EventController(ctx);
+		const failed: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+			model: "gemini-4-neon",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage:
+				"Antigravity CLI conversation replay is 255757 bytes, above the 150000-byte limit. Compact the conversation or start a new session; the prompt was not sent.",
+			timestamp: Date.now(),
+		};
+		await controller.handleEvent({ type: "message_start", message: failed });
+		await controller.handleEvent({ type: "message_end", message: failed });
+		expect(ctx.showPinnedError).toHaveBeenCalledTimes(1);
+
+		await controller.handleEvent({
+			type: "auto_compaction_start",
+			reason: "overflow",
+			action: "snapcompact",
+		});
+		expect(ctx.clearPinnedError).toHaveBeenCalledTimes(1);
+		controller.dispose();
 	});
 });

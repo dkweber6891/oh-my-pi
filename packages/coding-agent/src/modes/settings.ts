@@ -1136,7 +1136,7 @@ export const cfgDisplayAdvisorCollapsedLines = register({
 export const cfgDisplayCollapseCompacted = register({
 	id: "display.collapseCompacted",
 	type: "boolean",
-	default: true,
+	default: false,
 	ui: {
 		tab: "appearance",
 		group: "Display",

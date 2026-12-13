@@ -1024,6 +1024,12 @@ export interface InteractiveModeContext {
 	/** Refresh the running-subagents status badge from the active local or collab registry. */
 	syncRunningSubagentBadge(): void;
 	updateEditorBorderColor(): void;
+	/**
+	 * Append the latest compaction summary divider in place when `display.collapseCompacted`
+	 * is off, keeping existing scrollback untouched. Returns false when the caller should fall
+	 * back to a full {@link rebuildChatFromMessages} (e.g. collapsed mode or frame-rescue replacement).
+	 */
+	appendCompactionDivider(): boolean;
 	/** Redraw the transcript from the viewed session (the in-flight reply and its pending calls stay live in place). */
 	rebuildChatFromMessages(): void;
 	setTodos(todos: TodoItem[] | TodoPhase[]): void;

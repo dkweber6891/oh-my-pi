@@ -84,6 +84,22 @@ describe("executeCompaction UI lifecycle", () => {
 		expect(ctx.rebuildChatFromMessages).toHaveBeenCalledTimes(1);
 		expect(workingAtRebuild()).toBeUndefined();
 	});
+
+	it("keeps scrollback intact without rebuilding or replaying when appendCompactionDivider succeeds", async () => {
+		const { ctx, run, working } = buildCtx(async () => ({
+			summary: "summary",
+			firstKeptEntryId: "e1",
+			tokensBefore: 120_000,
+		}));
+		const appendCompactionDivider = vi.fn(() => true);
+		Object.assign(ctx, { appendCompactionDivider });
+
+		expect(await run()).toBe("ok");
+		expect(working()).toBeUndefined();
+		expect(appendCompactionDivider).toHaveBeenCalledTimes(1);
+		expect(ctx.rebuildChatFromMessages).not.toHaveBeenCalled();
+		expect(ctx.shell.host.replayHistory).not.toHaveBeenCalled();
+	});
 });
 
 describe("compaction queued for the next yield", () => {

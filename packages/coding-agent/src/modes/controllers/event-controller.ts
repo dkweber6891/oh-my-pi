@@ -3490,6 +3490,14 @@ export class EventController {
 		event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>,
 	): Promise<void> {
 		this.composerPrediction.cancel();
+		// Overflow compaction supersedes the overflow error banner: clear it without
+		// resurfacing the discarded overflow stub inline.
+		if (event.reason === "overflow" && this.#pinnedError) {
+			this.#pinnedErrorComponent = undefined;
+			this.#pinnedError = undefined;
+			this.#restorePinnedErrorInline = true;
+			this.ctx.clearPinnedError();
+		}
 		this.#showAutoCompactionRow(event);
 		// The session resumes maintenance right after this handler, often with synchronous work
 		// (a shake plan, a snapcompact render) that holds the frame timer: paint the row first.
@@ -3572,7 +3580,9 @@ export class EventController {
 				this.ctx.showStatus(label("done"), feedback.state);
 			}
 		} else if (event.result) {
-			this.ctx.rebuildChatFromMessages();
+			if (!this.ctx.appendCompactionDivider?.()) {
+				this.ctx.rebuildChatFromMessages();
+			}
 			this.ctx.statusLine.refresh();
 			if (event.errorMessage) this.ctx.showWarning(event.errorMessage);
 			else if (!event.skipped) this.ctx.showStatus(label("done"), feedback.state);

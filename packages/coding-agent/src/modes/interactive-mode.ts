@@ -141,7 +141,7 @@ import type { CompactMode, ShakeMode } from "../session/compaction";
 import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
-import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { type CompactionSummaryMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
@@ -4268,7 +4268,51 @@ export class InteractiveMode implements InteractiveModeContext {
 		return title ? [{ t: title, s: "em" }] : undefined;
 	}
 
+	#lastInlineCompaction: { block: TranscriptBlock; tokensBefore: number; method?: string } | undefined;
+
+	appendCompactionDivider(): boolean {
+		if (cfgDisplayCollapseCompacted.get(settings)) return false;
+		const transcript = this.shell.transcript;
+		const blocks = transcript.blocks();
+		if (blocks.length === 0) return false;
+		const context = this.viewSession.buildTranscriptSessionContext({ collapseCompactedHistory: false });
+		const latest = context.messages.findLast(
+			(message): message is CompactionSummaryMessage => message.role === "compactionSummary",
+		);
+		if (!latest) return false;
+		// A frame-rescue compaction replaces the immediately preceding snapcompact divider at the same cut point;
+		// fall back to a rebuild so we never show two dividers for one compaction.
+		const prior = this.#lastInlineCompaction;
+		if (
+			prior &&
+			blocks.includes(prior.block) &&
+			prior.method === "snapcompact" &&
+			latest.method === "snapcompact" &&
+			prior.tokensBefore === latest.tokensBefore &&
+			blocks.at(-1) === prior.block
+		) {
+			return false;
+		}
+		// Place the divider ahead of any live in-flight streaming/optimistic blocks if compacting mid-turn.
+		const live = new Set<TranscriptBlock>();
+		if (this.viewSession?.isStreaming) {
+			if (this.streaming) live.add(this.streaming.block);
+			for (const segment of this.#eventController.liveAssistantSegments()) live.add(segment.block);
+			for (const reply of this.#eventController.liveToolReplies()) live.add(reply.block);
+			for (const tool of this.pendingTools.values()) live.add(tool.block);
+		}
+		for (const block of this.#optimisticUserMessageBlocks) live.add(block);
+		const anchor = live.size > 0 ? blocks.find(block => live.has(block)) : undefined;
+		const block = this.presentMessage(latest, anchor ? { before: anchor } : undefined);
+		if (!block) return false;
+		this.transcriptBlocks.set(latest, block);
+		this.#lastInlineCompaction = { block, tokensBefore: latest.tokensBefore, method: latest.method };
+		this.#uiHelpers.discardParkedView();
+		return true;
+	}
+
 	rebuildChatFromMessages(): void {
+		this.#lastInlineCompaction = undefined;
 		this.#uiHelpers.discardParkedView();
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
