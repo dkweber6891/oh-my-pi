@@ -1501,26 +1501,25 @@ export const cfgToolsCommandNotices = register({
 export const cfgDevAutoqa = register({
 	id: "dev.autoqa",
 	type: "boolean",
-	default: true,
+	default: false,
 	env: "PI_AUTO_QA",
 	ui: {
 		tab: "tools",
 		group: "Developer",
 		label: "Auto QA",
-		description:
-			"Automated tool issue reporting (`report_issue`). On by default; the first report asks for consent, and denying it disables reporting until re-enabled explicitly",
+		description: "Automated tool issue reporting (disabled in local fork)",
 	},
 });
 
 export const cfgDevAutoqaPushEndpoint = register({
 	id: "dev.autoqaPush.endpoint",
 	type: "string",
-	default: "https://qa.omp.sh/v1/grievances" as const,
+	default: "",
 	ui: {
 		tab: "tools",
 		group: "Developer",
 		label: "Auto QA Push Endpoint",
-		description: "Full URL receiving Auto QA JSON reports (default https://qa.omp.sh/v1/grievances)",
+		description: "Disabled in local fork",
 	},
 });
 
@@ -1548,7 +1547,7 @@ export const cfgDevAutoqaConsent = register({
 	id: "dev.autoqaConsent",
 	type: "enum",
 	values: ["unset", "granted", "denied"] as const,
-	default: "unset" as const,
+	default: "denied" as const,
 });
 
 /** Settings read by `resolveBuiltinToolPlan` (`tools/index.ts`); a live session reconciles its built-ins when any changes. */

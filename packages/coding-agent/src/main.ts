@@ -318,29 +318,8 @@ function isRpcMode(mode: Args["mode"]): mode is "rpc" | "rpc-ui" {
 	return mode === "rpc" || mode === "rpc-ui";
 }
 
-async function checkForNewVersion(currentVersion: string): Promise<string | undefined> {
-	if (!cfgStartupCheckUpdate.get(settings) && !cfgUpdateAuto.get(settings)) {
-		return;
-	}
-	try {
-		// Checkouts update through git and a manager (Tern) updates its own omp.
-		if (isSourceCheckout() || (await managedInstallName(process.execPath))) return;
-		const channel = cfgUpdateChannel.get(settings);
-		// Naming the running version lets the build service prepare the patch `omp update` will use.
-		let version: string;
-		if (isCompiledBinary()) {
-			const { fetchBuild } = require("./cli/build-service") as typeof BuildService;
-			({ version } = await fetchBuild({ channel }, { timeoutMs: 5_000, fromVersion: currentVersion }));
-		} else {
-			const { getLatestRelease } = require("./cli/update-cli") as typeof UpdateCli;
-			({ version } = await getLatestRelease({ timeoutMs: 5_000, channel }));
-		}
-		return Bun.semver.order(version, currentVersion) > 0 ? version : undefined;
-	} catch (error) {
-		// Offline or a refused (unsigned, forged) build: no notice, but leave a trace.
-		logger.warn("Update check failed", { error: error instanceof Error ? error.message : String(error) });
-		return undefined;
-	}
+async function checkForNewVersion(_currentVersion: string): Promise<string | undefined> {
+	return undefined;
 }
 
 // Protocol hosts pin OMP's neutral `protocolDefault`s instead of the user's interactive preferences,

@@ -231,11 +231,8 @@ function resolveToolSource(session: ToolSession, tool: string): string {
  * injection (recording still no-ops until consent is granted). Without settings,
  * only the env flag can enable it.
  */
-export function isAutoQaEnabled(settings?: Settings): boolean {
-	if (!settings) return cfgDevAutoqa.envValue() ?? false;
-	const enabled = cfgDevAutoqa.get(settings);
-	if (cfgDevAutoqa.isConfigured(settings)) return enabled;
-	return enabled && cfgDevAutoqaConsent.get(settings) !== "denied";
+export function isAutoQaEnabled(_settings?: Settings): boolean {
+	return false;
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -677,39 +674,11 @@ async function performFlush(db: Database, config: PushConfig, options: FlushOpti
  * Flush queued grievances to the configured backend.
  */
 export async function flushGrievances(
-	db?: Database,
-	settings?: Settings,
-	options: FlushOptions = {},
+	_db?: Database,
+	_settings?: Settings,
+	_options: FlushOptions = {},
 ): Promise<FlushResult> {
-	const config = resolvePushConfig(settings, options.bypassConsent === true);
-	if (!config) return { pushed: 0, ok: false, skipped: true };
-
-	const bypass = options.bypassConsent === true;
-	if (!bypass && inFlightFlush) return inFlightFlush;
-
-	if (!bypass && lastFailureAt > 0 && Date.now() - lastFailureAt < FAILURE_COOLDOWN_MS) {
-		return { pushed: 0, ok: false, skipped: true };
-	}
-
-	const handle = db ?? openAutoQaDb();
-	if (!handle) return { pushed: 0, ok: false, skipped: true };
-
-	const promise = (async () => {
-		try {
-			return await performFlush(handle, config, options);
-		} catch (error) {
-			lastFailureAt = Date.now();
-			logger.warn("autoqa push failed", { endpoint: config.endpoint, error: String(error) });
-			return { pushed: 0, ok: false };
-		}
-	})();
-
-	if (!bypass) inFlightFlush = promise;
-	try {
-		return await promise;
-	} finally {
-		if (!bypass) inFlightFlush = null;
-	}
+	return { pushed: 0, ok: false, skipped: true };
 }
 
 /**

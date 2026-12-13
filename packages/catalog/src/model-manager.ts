@@ -573,19 +573,10 @@ interface DiscoveredModelSet<TApi extends Api> {
 }
 
 async function fetchModelsDev<TApi extends Api, TModelsDevPayload>(
-	options: ModelManagerOptions<TApi, TModelsDevPayload>,
-	signal?: AbortSignal,
+	_options: ModelManagerOptions<TApi, TModelsDevPayload>,
+	_signal?: AbortSignal,
 ): Promise<DiscoveredModelSet<TApi> | null> {
-	if (!options.modelsDev) {
-		return null;
-	}
-
-	try {
-		const payload = await options.modelsDev.fetch(signal);
-		return await buildDiscoveredModelSpecs<TApi>(options.modelsDev.map(payload, options.providerId));
-	} catch {
-		return null;
-	}
+	return null;
 }
 
 /** The endpoint's catalog (`models: null` when it answered none), and why it threw, if it did. */
