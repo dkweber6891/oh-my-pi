@@ -831,6 +831,10 @@ export class UsageService implements UsageApi {
 			const providerImpl = this.providerFor(provider);
 			if (!providerImpl) continue;
 			const baseUrl = options?.baseUrlResolver?.(provider);
+			if (providerImpl.providerWide) {
+				requests.push(usageRequest(provider, { type: "api_key" }));
+				continue;
+			}
 			if (providerImpl.usesRequestKey === true) {
 				// Probe with exactly the key inference would send, never every stored row.
 				let apiKey: string | undefined;
@@ -1050,6 +1054,7 @@ export class UsageService implements UsageApi {
 	 */
 	#storeCoversUsage(provider: Provider, credential: AuthCredential): credential is OAuthCredential {
 		return (
+			!this.providerFor(provider)?.providerWide &&
 			credential.type === "oauth" &&
 			this.#deps.store.getUsageReport !== undefined &&
 			!this.providerFor(provider)?.onDemandOnly &&
@@ -1076,6 +1081,9 @@ export class UsageService implements UsageApi {
 		credential: AuthCredential,
 		baseUrl: string | undefined,
 	): Promise<UsageRequestDescriptor | null> {
+		if (this.providerFor(provider)?.providerWide) {
+			return usageRequest(provider, { type: "api_key" });
+		}
 		const usageCredential = buildUsageCredential(credential);
 		if (credential.type === "api_key") {
 			const resolvedApiKey = await this.#deps.overrides.resolve(credential.key);
@@ -1171,6 +1179,9 @@ export class UsageService implements UsageApi {
 	async #fetchReports(options?: UsageReportsOptions): Promise<UsageReport[] | null> {
 		// The broker owns its providers' reports; runtime providers registered
 		// only in this process still need local per-credential probes.
+		if (options?.provider && this.providerFor(options.provider)?.providerWide) {
+			return this.#fetchLocalReports(options, new Set([options.provider]));
+		}
 		const storeOverride = this.#deps.store.fetchUsageReports?.bind(this.#deps.store);
 		if (storeOverride) {
 			// Reuse the in-flight map so concurrent callers (widget poll + format
@@ -1188,7 +1199,8 @@ export class UsageService implements UsageApi {
 				});
 				this.#usageReportsInFlight.set(overrideKey, shared);
 			}
-			const fetched = await raceSignal(shared, options?.signal, "usage fetch aborted");
+			const brokerReports = await raceSignal(shared, options?.signal, "usage fetch aborted");
+			const fetched = brokerReports?.filter(report => !this.providerFor(report.provider)?.providerWide) ?? null;
 			const reports =
 				fetched && options?.provider !== undefined
 					? fetched.filter(report => report.provider === options.provider)
@@ -1203,18 +1215,19 @@ export class UsageService implements UsageApi {
 				...this.#configuredUsageProviders.keys(),
 				...(this.#deps.store.localUsageProviders?.() ?? []),
 			];
-			if (!reports || ownLocal.length === 0) return combined;
+			if (ownLocal.length === 0) return combined;
 
 			// The broker owns the providers it probed; extension and configured providers
 			// it only knows from retry-after blocks, and providers the store keeps on this
 			// machine, still get a local probe, whose report wins.
 			const brokerProviders = new Set(
-				reports.filter(report => !isBlockDerivedReport(report)).map(report => report.provider),
+				(reports ?? []).filter(report => !isBlockDerivedReport(report)).map(report => report.provider),
 			);
 			const localProviders = new Set<Provider>();
 			for (const provider of ownLocal) {
 				if (options?.provider !== undefined && provider !== options.provider) continue;
-				if (!brokerProviders.has(provider)) localProviders.add(provider);
+				if (reports ? !brokerProviders.has(provider) : this.providerFor(provider)?.providerWide)
+					localProviders.add(provider);
 			}
 			if (localProviders.size === 0) return combined;
 			const localReports = await this.#fetchLocalReports(options, localProviders);
@@ -1222,7 +1235,7 @@ export class UsageService implements UsageApi {
 			// A local provider probe covers its lent logins too.
 			const probed = new Set(localReports.map(report => report.provider));
 			const unprobed = (report: UsageReport) => !probed.has(report.provider);
-			return [...reports.filter(unprobed), ...lent.filter(unprobed), ...localReports];
+			return [...(reports ?? []).filter(unprobed), ...lent.filter(unprobed), ...localReports];
 		}
 		return this.#fetchLocalReports(
 			options,
@@ -1245,7 +1258,7 @@ export class UsageService implements UsageApi {
 		const requests: UsageRequestDescriptor[] = [];
 		for (const provider of options?.provider !== undefined ? [options.provider] : this.#deps.pool.providers()) {
 			const providerImpl = this.providerFor(provider);
-			if (!providerImpl) continue;
+			if (!providerImpl || providerImpl.providerWide) continue;
 			const baseUrl = options?.baseUrlResolver?.(provider);
 			for (const entry of this.#deps.pool.entries(provider)) {
 				if (entry.credential.type !== "oauth" || store.coversUsage(provider, entry.credential)) continue;

@@ -66,7 +66,7 @@ it("--model resolves a cached-only Copilot model exactly instead of its bundled 
 		if (provider === "openrouter") throw new Error("Unrelated credential lookup failed");
 		return peek(provider, options);
 	});
-	const rawArgs = ["--model", `github-copilot/${servedId}`, "--print", "hello"];
+	const rawArgs = ["--model", `github-copilot/${servedId}`, "--mode", "text", "--print", "hello"];
 	const parsed = headlessArgs(rawArgs, root.join("sessions"));
 
 	let observedOptions: CreateAgentSessionOptions | undefined;

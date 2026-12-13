@@ -68,7 +68,10 @@ export const launchHelp = {
 			description: "Add a workspace directory beyond the working directory (repeatable)",
 			multiple: true,
 		}),
-		print: Flags.boolean({ char: "p", description: "Non-interactive mode: process prompt and exit" }),
+		print: Flags.boolean({
+			char: "p",
+			description: "Run a one-shot prompt via llm-launch (use --mode text for the omp runtime)",
+		}),
 		continue: Flags.boolean({ char: "c", description: "Continue previous session" }),
 		resume: Flags.string({ char: "r", description: "Resume a session (by ID prefix, path, or picker if omitted)" }),
 		restore: Flags.string({

@@ -7,9 +7,18 @@
  */
 import { globMatch } from "./cascade";
 import rules from "./rules.json";
-import type { CompiledMatchList } from "./types";
+import type { CompiledMatchList, NativeCliBackend } from "./types";
 
 const behavior = rules.behavior;
+
+export function nativeCliProviders(): string[] {
+	return Object.keys(behavior.nativeCli);
+}
+
+/** Only an explicitly mapped provider may hand a prompt to a native CLI. */
+export function nativeCliFor(provider: string): NativeCliBackend | undefined {
+	return Object.hasOwn(behavior.nativeCli, provider) ? behavior.nativeCli[provider] : undefined;
+}
 
 function matchesList(match: CompiledMatchList, model: string, modelLower: string): boolean {
 	if (match.exact?.some(candidate => candidate === model)) return true;

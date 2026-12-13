@@ -132,7 +132,12 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	const result = await executeBash(command, {
 		cwd: session.cwd,
 		env: {
-			...sessionShellEnv({ id: owningSessionId(session), file: session.getSessionFile() }),
+			...sessionShellEnv({
+				id: owningSessionId(session),
+				file: session.getSessionFile(),
+				model: session.getActiveModelString?.(),
+				subagent: (session.taskDepth ?? 0) > 0,
+			}),
 			PI_TOOL_CALL_ID: options.parentToolCallId ?? "",
 		},
 		timeout: seconds * 1000,

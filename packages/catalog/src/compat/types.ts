@@ -341,8 +341,15 @@ export interface CompiledRetryResetTimezone {
 	offset: string;
 }
 
+export interface NativeCliBackend {
+	backend: "claude-code" | "codex" | "antigravity";
+	budgetProvider: string;
+	modelScoped: boolean;
+}
+
 /** Compiled runtime behavior vocabulary (`runtime/behavior.kdl`). */
 export interface CompiledBehavior {
+	nativeCli: Record<string, NativeCliBackend>;
 	/** Upstream raw-text tokenizer assignments by exact, lowercased bare wire ID. */
 	modelTokenizers: Record<string, ModelTokenizer>;
 	openaiResponsesHeuristic?: CompiledResponsesHeuristic;

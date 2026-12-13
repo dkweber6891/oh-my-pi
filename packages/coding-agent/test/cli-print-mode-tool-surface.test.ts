@@ -70,7 +70,7 @@ async function startupToolNames(argv: string[], settings: Readonly<Record<string
 
 describe("print mode tool surface", () => {
 	it("keeps todo in print runs like every other mode", async () => {
-		expect(await startupToolNames(["-p", "hi"])).toContain("todo");
+		expect(await startupToolNames(["--mode", "text", "-p", "hi"])).toContain("todo");
 		expect(await startupToolNames(["--mode", "json", "hi"])).toContain("todo");
 	}, 60_000);
 });

@@ -161,6 +161,7 @@ function usageProviderView(provider: UsageProvider): UsageProvider {
 		retainLastGoodOnFailure: provider.retainLastGoodOnFailure,
 		failureBackoffMs: provider.failureBackoffMs,
 		usesRequestKey: provider.usesRequestKey,
+		providerWide: provider.providerWide,
 		fetchUsage: (params, ctx) => provider.fetchUsage(params, ctx),
 	};
 	const parse = provider.parseRateLimitHeaders;

@@ -1,6 +1,11 @@
 // Provider and model behavior needed before or outside exact bundled-model lookup.
 
 behavior {
+	// Native one-shot backends. Never switch third-party gateways to a direct account.
+	native-cli "codex" "openai-codex" "openai" budget="BUDGET_PROVIDER_CODEX"
+	native-cli "claude-code" "anthropic" budget="BUDGET_PROVIDER_CLAUDE"
+	native-cli "antigravity" "antigravity-cli" budget="BUDGET_PROVIDER_ANTIGRAVITY" model-scoped=#true
+
 	// Exact SDK assignments, not version ranges: a suffix may name another model
 	// (e.g. image generation), and Google has not mapped the Gemini 4 line.
 	// https://github.com/googleapis/python-genai/blob/main/google/genai/_local_tokenizer_loader.py

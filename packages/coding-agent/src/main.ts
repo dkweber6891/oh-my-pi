@@ -36,6 +36,7 @@ import {
 import { applyExtensionFlags, type ExtensionFlagSink } from "./cli/extension-flags";
 import { isSessionPathArg } from "./cli/flag-tables";
 import type * as FileProcessor from "./cli/file-processor";
+import { isNativePrint, resolveNativePrintTarget, runNativePrint } from "./cli/native-print";
 import { buildInitialMessage } from "./cli/initial-message";
 import { KeybindingsManager } from "./config/keybindings/keybindings";
 import { formatKeyHint } from "./ui/keys/hints";
@@ -1793,6 +1794,25 @@ export async function disposeSessionQuietly(session: AgentSession): Promise<void
 	await session.dispose().catch(() => undefined);
 }
 
+async function prepareLaunchInput(args: Args, pipedInput: string | undefined, settings: Settings) {
+	const processedFiles =
+		args.fileArgs.length > 0
+			? await logger.time("processFileArguments", () => {
+					const { processFileArguments } = require("./cli/file-processor") as typeof FileProcessor;
+					return processFileArguments(args.fileArgs, {
+						autoResizeImages: !cfgImagesNoAutoResize.get(settings),
+					});
+				})
+			: undefined;
+	return buildInitialMessage({
+		parsed: args,
+		fileText: processedFiles?.text,
+		fileImages: processedFiles?.images,
+		fileAudios: processedFiles?.audios,
+		stdinContent: pipedInput,
+	});
+}
+
 export async function runRootCommand(
 	parsedArgs: Args,
 	rawArgs: string[],
@@ -1977,6 +1997,24 @@ export async function runRootCommand(
 		if (parsedArgs.maxFps !== undefined) cfgTuiMaxFps.override(settingsInstance, parsedArgs.maxFps);
 		if (parsedArgs.onlyMcp !== undefined) cfgMcpAllowedServers.override(settingsInstance, parsedArgs.onlyMcp);
 		if (parsedArgs.motion !== undefined) cfgTuiMotion.override(settingsInstance, parsedArgs.motion);
+
+		if (isNativePrint(parsedArgs, isInteractive)) {
+			if (reportInvalidFlagValues(parsedArgs) || reportUnrecognizedFlags(parsedArgs)) process.exit(2);
+			const target = resolveNativePrintTarget(parsedArgs, settingsInstance, modelRegistry, process.env);
+			const { initialMessage, initialImages, initialAudios } = await prepareLaunchInput(
+				parsedArgs,
+				pipedInput,
+				settingsInstance,
+			);
+			if (initialImages || initialAudios) throw new CliUsageError("Native print accepts text attachments only.");
+			const message = initialMessage ?? parsedArgs.messages.shift();
+			if (!message?.trim() || parsedArgs.messages.length)
+				throw new CliUsageError("Native print requires one text prompt.");
+			stopStartupWatchdog();
+			logger.endTiming();
+			await postmortem.quit(await runNativePrint(target, message, cwd, parsedArgs.maxTime));
+			return;
+		}
 
 		const symbolPreset = cfgSymbolPreset.get(settingsInstance);
 		const colorBlindMode = cfgColorBlindMode.get(settingsInstance);
@@ -2389,27 +2427,12 @@ export async function runRootCommand(
 		if (autoPrintNeedsArgPrompt && initialArgs.messages.length === 0 && initialArgs.fileArgs.length === 0) {
 			exitWithoutTerminal();
 		}
-		const processedFiles =
-			initialArgs.fileArgs.length > 0
-				? await logger.time("processFileArguments", () => {
-						const { processFileArguments } = require("./cli/file-processor") as typeof FileProcessor;
-						return processFileArguments(initialArgs.fileArgs, {
-							autoResizeImages: !cfgImagesNoAutoResize.get(settingsInstance),
-						});
-					})
-				: undefined;
 		const {
 			initialMessage,
 			initialImages,
 			initialAudios,
 			commandStart: initialCommandStart,
-		} = buildInitialMessage({
-			parsed: initialArgs,
-			fileText: processedFiles?.text,
-			fileImages: processedFiles?.images,
-			fileAudios: processedFiles?.audios,
-			stdinContent: pipedInput,
-		});
+		} = await prepareLaunchInput(initialArgs, pipedInput, settingsInstance);
 
 		const showStartupSplash = shouldShowStartupSplash({
 			configured: cfgStartupShowSplash.get(settingsInstance),

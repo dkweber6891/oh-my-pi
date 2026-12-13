@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import type { Agent } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
+import { formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
 	type BashPtyOptions,
@@ -143,7 +144,13 @@ export class BashRunner {
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
 					env: {
 						...shellEnv,
-						...sessionShellEnv({ id: target.sessionId, file: this.#host.sessionManager.getSessionFile() }),
+						...sessionShellEnv({
+							id: target.sessionId,
+							file: this.#host.sessionManager.getSessionFile(),
+							model: this.#host.agent.state.model
+								? formatModelStringWithRouting(this.#host.agent.state.model)
+								: undefined,
+						}),
 					},
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,

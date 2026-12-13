@@ -8,6 +8,9 @@
 ### Added
 
 - On GPT-5.4 and later through OpenAI, ChatGPT sign-in and OpenCode Go, tools enabled mid-conversation are added with `additional_tools` input items instead of changing the request's `tools`, so the cached prompt prefix and earlier reasoning stay intact; tools turned off stay declared until the conversation is compacted. An endpoint that rejects these items gets the request retried with the tools declared directly, and is sent that way for the rest of the session
+### Added
+
+- Usage providers can report a shared quota without reading or refreshing account credentials.
 
 ### Fixed
 

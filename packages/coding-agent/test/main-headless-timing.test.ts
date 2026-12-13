@@ -49,11 +49,15 @@ describe("startup timing after a headless runner starts", () => {
 		const savedTiming = process.env.PI_TIMING;
 		delete process.env.PI_TIMING;
 		try {
-			await runRootCommand(headlessArgs(["--print", "hello"], dir.path()), ["--print", "hello"], {
-				discoverAuthStorage: async () => authStorage,
-				settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
-				createAgentSession: async () => ({ session }) as unknown as CreateAgentSessionResult,
-			});
+			await runRootCommand(
+				headlessArgs(["--mode", "text", "--print", "hello"], dir.path()),
+				["--mode", "text", "--print", "hello"],
+				{
+					discoverAuthStorage: async () => authStorage,
+					settings: Settings.isolated({ "marketplace.autoUpdate": "off" }),
+					createAgentSession: async () => ({ session }) as unknown as CreateAgentSessionResult,
+				},
+			);
 		} finally {
 			if (savedTiming !== undefined) process.env.PI_TIMING = savedTiming;
 			quitSpy.mockRestore();

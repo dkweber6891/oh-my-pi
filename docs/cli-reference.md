@@ -204,10 +204,24 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 
 ### Headless / print mode
 
-`--print` / `-p` runs `omp` non-interactively: it processes the prompts, writes
-the last assistant response to stdout, and exits without entering the TUI. Text
-output is emitted after the turn completes, not token-by-token; a `Working...`
-indicator goes to stderr. This is the entry point for scripting and automation.
+Plain `omp -p` and piped prompts use `llm-launch` with the native Codex,
+Claude Code or Antigravity CLI. OMP selects `--model`, then the calling OMP
+session's active model, then `modelRoles.default`. An explicit preset supplies
+its own default. Missing models and unsupported providers fail before launch.
+Supply one text prompt, optionally with stdin or text files. The launcher runs
+with tracing disabled. OMP prints only the final response and refuses recursive
+native launches.
+
+Use `--mode text` to run a full OMP session without the TUI. Session resumes,
+structured output, explicit tool controls, custom prompts, extensions and cost
+flags also use the OMP runtime. The background-job settings below apply to that runtime.
+
+OMP reads shared quotas for these backends from Autobuilder's
+`GetBudgetStatus` endpoint on `localhost:20000`, including for `omp usage`.
+A fresh `stop` decision prevents a native launch with exit code 3. If the
+service fails, takes longer than two seconds, or returns an invalid or stale
+snapshot (over 45 minutes old), the launch proceeds with a warning on stderr.
+OMP sends only the budget provider and, for Antigravity launches, the model ID.
 
 ```sh
 # Print the answer and exit

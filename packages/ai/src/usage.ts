@@ -482,6 +482,8 @@ export interface UsageProvider {
 	 * auth cascade) instead of every stored credential.
 	 */
 	usesRequestKey?: boolean;
+	/** One shared quota source, queried without resolving or refreshing any credentials. */
+	providerWide?: boolean;
 }
 
 /** Request context used when ranking usage for a specific model. */

@@ -316,6 +316,7 @@ function parseRoleDefaults(node: KdlNodeView): { role: string; models: string[] 
 /** Compiles the runtime behavior source (may be absent → empty vocabulary). */
 export function compileBehavior(source: { file: string; text: string } | undefined): CompiledBehavior {
 	const behavior: CompiledBehavior = {
+		nativeCli: Object.create(null),
 		modelTokenizers: Object.create(null),
 		modelOperations: [],
 		cursorParameters: [],
@@ -341,6 +342,21 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 	if (root.name !== "behavior" || root.args.length > 0 || root.props.length > 0) malformed(root);
 	for (const node of ensureContainer(root, [])) {
 		switch (node.name) {
+			case "native-cli": {
+				ensureLeaf(node, ["budget", "model-scoped"]);
+				const [backend, ...providers] = positionalStrings(node);
+				if (backend !== "codex" && backend !== "claude-code" && backend !== "antigravity") malformed(node);
+				if (!providers.length) malformed(node);
+				for (const provider of providers) {
+					if (!provider || Object.hasOwn(behavior.nativeCli, provider)) malformed(node);
+					behavior.nativeCli[provider] = {
+						backend,
+						budgetProvider: requiredProp(node, "budget"),
+						modelScoped: propBool(node, "model-scoped") ?? false,
+					};
+				}
+				break;
+			}
 			case "model-tokenizer": {
 				ensureLeaf(node, []);
 				const [name, ...ids] = positionalStrings(node);

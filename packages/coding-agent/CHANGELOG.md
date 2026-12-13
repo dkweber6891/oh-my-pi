@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Plain `omp -p` and piped prompts now require a session model and `llm-launch` on PATH. Use `--mode text` to run the OMP harness.
+
 ### Added
 
 - `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
@@ -68,6 +72,10 @@
 - A stalled request's status line shows only what the request is doing; its provider and model moved into the expanded details
 - In Tern, edit and AST edit diffs still streaming in stay inline until complete, instead of flipping from side by side to inline when a long line arrives
 - Status messages that only repeated what is already on screen: `--restore` with nothing to resume or only the turn to resume, "Resumed session", "Retrying the turn", "Navigated to selected point", "Sent queued message", "Fallback succeeded", "Transcribing...", "Naming background tan…", "Continuing with <model>", "Plan updated in external editor", "Aborting the request to retry it", extension reload/branch notices, and "… cancelled" after you dismiss a prompt; `/loop`, `/vibe` and `/precise` now just say the mode is enabled
+
+### Changed
+
+- OMP reads Codex, Claude and Antigravity quotas from local Autobuilder and continues when the service cannot provide a current budget.
 
 ### Fixed
 

@@ -108,7 +108,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 		if (scenario === "continue") args.push("-c");
 		if (scenario === "resume") args.push("--resume", file);
 		if (scenario === "rpc-resume") args.push("--mode", "rpc", "--resume", file);
-		if (scenario === "headless") args.push("-p", "Continue.");
+		if (scenario === "headless") args.push("--mode", "text", "-p", "Continue.");
 		if (scenario === "override") args.push("--model", "resume-fixture/fresh");
 		if (scenario === "expired-deadline") args.push("--max-time", "30");
 		Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });

@@ -39,12 +39,14 @@ import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
+import { nativeCliProviders } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { getAgentDbPath, getAgentDir, isInteractiveHost, logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { combine, effectsSettings, type ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
 import type { AuthStorage } from "./auth-storage";
+import { localBudgetUsageProvider } from "./local-budget";
 
 import {
 	cfgAuthAccountPolicies,
@@ -363,6 +365,11 @@ export async function discoverAuthStorage(
 		agentDir,
 		configValueResolver: resolveConfigValue,
 	});
+	if (!options?.authStorageOptions?.usageProviderResolver) {
+		for (const provider of nativeCliProviders()) {
+			storage.usage.setProvider(provider, localBudgetUsageProvider(provider));
+		}
+	}
 	const config: OpenedAuthConfig = {
 		agentDir,
 		brokerConfig,
