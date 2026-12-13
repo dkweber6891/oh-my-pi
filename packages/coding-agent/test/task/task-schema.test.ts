@@ -114,6 +114,7 @@ describe("task schema per-call model field", () => {
 		["off", false],
 		["eval", false],
 		["on", true],
+		["any", true],
 	] as const)("advertises model only when task.perCallModel allows task calls (%s)", async (mode, advertised) => {
 		const tool = await toolFor({ "task.perCallModel": mode });
 		expect(JSON.stringify(tool.parameters.toJsonSchema()).includes('"model"')).toBe(advertised);
@@ -289,6 +290,20 @@ describe("task spawn validation", () => {
 
 		cfgTaskPerCallModel.override(session.settings, "off");
 		expect(tool.description).not.toContain("mock/replacement");
+	});
+
+	it("advertises available chat models by provider when task.perCallModel is any", async () => {
+		mockDiscovery([]);
+		const codexModel = createMockModel({ provider: "openai-codex", id: "gpt-6.2-sol" });
+		const claudeModel = createMockModel({ provider: "claude-bridge", id: "claude-opus-4-6" });
+		const session = createSession({ "task.perCallModel": "any" });
+		Object.assign(session, {
+			modelRegistry: { getAll: () => [codexModel, claudeModel], getAvailable: () => [codexModel, claudeModel] },
+		});
+		const text = (await TaskTool.create(session)).description;
+		expect(text).toContain("Any available authenticated chat model is permitted");
+		expect(text).toContain("`openai-codex`: `gpt-6.2-sol`");
+		expect(text).toContain("`claude-bridge`: `claude-opus-4-6`");
 	});
 
 	it.each([

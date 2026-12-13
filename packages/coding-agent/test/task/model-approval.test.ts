@@ -25,7 +25,11 @@ import {
 	PerCallModelError,
 	type PerCallModelGrants,
 } from "@oh-my-pi/pi-coding-agent/task/model-approval";
-import { cfgTaskPerCallModelAllow, perCallModelEnabled } from "@oh-my-pi/pi-coding-agent/task/settings";
+import {
+	cfgTaskPerCallModelAllow,
+	perCallModelAllowAny,
+	perCallModelEnabled,
+} from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { AgentSource } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { YAML } from "bun";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
@@ -563,18 +567,55 @@ describe("project settings and per-call grants", () => {
 	);
 
 	it.each([
-		{ operator: "off", repository: "on", task: false, evalCall: false },
-		{ operator: "on", repository: "off", task: false, evalCall: false },
-		{ operator: "on", repository: "eval", task: false, evalCall: true },
-		{ operator: "eval", repository: "on", task: false, evalCall: true },
+		{ operator: "off", repository: "on", task: false, evalCall: false, any: false },
+		{ operator: "off", repository: "any", task: false, evalCall: false, any: false },
+		{ operator: "on", repository: "any", task: true, evalCall: true, any: false },
+		{ operator: "on", repository: "off", task: false, evalCall: false, any: false },
+		{ operator: "on", repository: "eval", task: false, evalCall: true, any: false },
+		{ operator: "eval", repository: "on", task: false, evalCall: true, any: false },
+		{ operator: "any", repository: "any", task: true, evalCall: true, any: true },
+		{ operator: "any", repository: "on", task: true, evalCall: true, any: false },
+		{ operator: "any", repository: "eval", task: false, evalCall: true, any: false },
+		{ operator: "any", repository: "off", task: false, evalCall: false, any: false },
 	])(
 		"lets project task.perCallModel $repository only narrow operator $operator",
-		async ({ operator, repository, task, evalCall }) => {
+		async ({ operator, repository, task, evalCall, any }) => {
 			const settings = await load({ task: { perCallModel: operator } }, { task: { perCallModel: repository } });
 			expect(perCallModelEnabled(settings, "task")).toBe(task);
 			expect(perCallModelEnabled(settings, "eval")).toBe(evalCall);
+			expect(perCallModelAllowAny(settings)).toBe(any);
 		},
 	);
+
+	it("approves any available chat model in task.perCallModel: any while respecting allowlist, disabled providers, and non-chat models", () => {
+		const settings = Settings.isolated({ "task.perCallModel": "any" });
+		const grants: PerCallModelGrants = { settings, agentName: "worker" };
+		expect(approved(target, grants)).toBe(true);
+		expect(approved(sonnet, grants)).toBe(true);
+		expect(approved(image, grants)).toBe(false);
+
+		const adv = getPerCallModelAdvertisement(settings, undefined, registry);
+		expect(adv.allowAny).toBe(true);
+		expect(adv.availableProviders?.map(group => group.provider)).toContain("mock");
+		expect(adv.availableProviders?.map(group => group.provider)).toContain("openrouter");
+
+		const allowSettings = Settings.isolated({
+			"task.perCallModel": "any",
+			"task.perCallModelAllow": ["mock/target"],
+		});
+		expect(approved(target, { settings: allowSettings, agentName: "worker" })).toBe(true);
+		expect(approved(other, { settings: allowSettings, agentName: "worker" })).toBe(false);
+
+		const disabledSettings = Settings.isolated({
+			"task.perCallModel": "any",
+			disabledProviders: ["openrouter"],
+		});
+		expect(approved(sonnet, { settings: disabledSettings, agentName: "worker" })).toBe(false);
+		expect(approved(target, { settings: disabledSettings, agentName: "worker" })).toBe(true);
+		expect(
+			getPerCallModelAdvertisement(disabledSettings, undefined, registry).availableProviders?.map(g => g.provider),
+		).not.toContain("openrouter");
+	});
 
 	it("drops the frontmatter grant of an agent the project disables", async () => {
 		const settings = await load({}, { task: { disabledAgents: ["worker"] } });

@@ -49,6 +49,18 @@ BLOCKING agents return inline.
 {% if perCallModelEnabled %}
 - `model`: one exact `provider/model-id[@upstream][:level]` string for this spawn only{% if batchEnabled %}; per `tasks[]` item{% endif %}.
   - `@upstream` pins an aggregator route and is part of the model identity.
+{% if perCallModelAdvertisement.allowAny %}
+  - Any available authenticated chat model is permitted; write one exact `provider/model-id[:level]` selector (no roles, arrays, globs or partial IDs).
+{% if perCallModelAdvertisement.availableProviders %}
+  - Available (`provider`: `model-id`, …):
+{% for group in perCallModelAdvertisement.availableProviders %}
+    - `{{ group.provider }}`: {{ group.models | join("`, `") | wrap("`", "`") }}{% if group.omitted %} (+{{ group.omitted }} more){% endif %}
+{% endfor %}
+{% endif %}
+{% if perCallModelAdvertisement.allowlist %}
+  - Allowlist: {{ perCallModelAdvertisement.allowlist | join("`, `") | wrap("`", "`") }} (required).
+{% endif %}
+{% else %}
   - Only operator-approved models; no roles, arrays, globs or partial IDs.
   - Approved:
 {% for modelRole in perCallModelAdvertisement.roles %}
@@ -61,6 +73,7 @@ BLOCKING agents return inline.
   - A listed glob approves matching exact IDs; write the exact ID, NEVER the glob.
 {% if perCallModelAdvertisement.allowlist %}
   - Allowlist: {{ perCallModelAdvertisement.allowlist | join("`, `") | wrap("`", "`") }} (must also be approved).
+{% endif %}
 {% endif %}
   - An agent's `task.agentModelOverrides` entry or user-chosen effort conflicts with `model`.
   - Omit unless needed.

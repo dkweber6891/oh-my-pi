@@ -12,11 +12,21 @@ await agent(prompt, { agent?, label?, schema?, schemaMode?, isolated?, apply?, m
 {% if perCallModel %}
   - `model`: one exact `provider/model-id[@upstream][:level]` string for this call only.
     - `@upstream` pins an aggregator route and is part of the model identity.
+{% if perCallModelAdvertisement.allowAny %}
+    - Any available authenticated chat model is permitted; write one exact `provider/model-id[:level]` selector (no roles, arrays, globs or partial IDs).
+{% if perCallModelAdvertisement.availableProviders %}
+    - Available: {% for group in perCallModelAdvertisement.availableProviders %}{{ "; " if not loop.first }}`{{ group.provider }}`: {% for id in group.models %}{{ ", " if not loop.first }}`{{ id }}`{% endfor %}{% if group.omitted %} (+{{ group.omitted }} more){% endif %}{% endfor %}.
+{% endif %}
+{% if perCallModelAdvertisement.allowlist %}
+    - Allowlist: {% for item in perCallModelAdvertisement.allowlist %}{{ ", " if not loop.first }}`{{ item }}`{% endfor %} (required).
+{% endif %}
+{% else %}
     - Only operator-approved models; no roles, arrays, globs or partial IDs.
     - Approved: {% for role in perCallModelAdvertisement.roles %}{{ ", " if not loop.first }}{% for pattern in role.patterns %}{{ ", " if not loop.first }}`{{ pattern }}`{% endfor %} ({{ role.role }}){% endfor %}{% if perCallModelAdvertisement.roles %}; {% endif %}{% if not perCallModelAdvertisement.parentModelWithheld %}your own current model; {% endif %}the selected bundled/user agent's own configured model.
     - A listed glob approves matching exact IDs; write the exact ID, NEVER the glob.
 {% if perCallModelAdvertisement.allowlist %}
     - Allowlist: {% for item in perCallModelAdvertisement.allowlist %}{{ ", " if not loop.first }}`{{ item }}`{% endfor %} (must also be approved).
+{% endif %}
 {% endif %}
     - An agent's `task.agentModelOverrides` entry or user-chosen effort conflicts with it.
     - Unavailable → stop and report; NEVER substitute another.

@@ -379,18 +379,23 @@ export const cfgTaskEnableEffort = register({
 export const cfgTaskPerCallModel = register({
 	id: "task.perCallModel",
 	type: "enum",
-	values: ["off", "eval", "on"] as const,
+	values: ["off", "eval", "on", "any"] as const,
 	default: "off",
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
 		label: "Per-Call Model",
 		description:
-			"Whether a subagent call may pick its model with one exact provider/model-id[@upstream][:level] selector. An @upstream pin is part of the model identity and is supported only by aggregators. Only models the configuration already routes to are accepted. Project settings can turn it off but not on, and never approve a model.",
+			"Whether a subagent call may pick its model with one exact provider/model-id[@upstream][:level] selector. An @upstream pin is part of the model identity and is supported only by aggregators. In `eval`/`on`, only models the configuration already routes to are accepted; in `any`, any available authenticated chat model is accepted (still narrowed by `task.perCallModelAllow` and `disabledProviders`). Project settings can narrow this setting but never widen it.",
 		options: [
 			{ value: "off", label: "Off", description: "Reject `model` on task items and eval agent()/workpool()" },
 			{ value: "eval", label: "Eval only", description: "Accept `model` in eval agent() and workpool() only" },
-			{ value: "on", label: "On", description: "Accept `model` on task items and in eval agent()/workpool()" },
+			{ value: "on", label: "On", description: "Accept operator-granted `model` on task items and in eval agent()/workpool()" },
+			{
+				value: "any",
+				label: "Any available",
+				description: "Accept any available authenticated chat `model` on task items and in eval agent()/workpool()",
+			},
 		],
 	},
 });
@@ -398,13 +403,22 @@ export const cfgTaskPerCallModel = register({
 /**
  * Whether `task.perCallModel` accepts a per-call `model` for this invocation kind. The operator's
  * layers ({@link Settings.grantAuthority}) must enable it; project and subagent-injected settings,
- * which the live merged value includes, can only turn it off.
+ * which the live merged value includes, can only narrow it.
  */
 export function perCallModelEnabled(settings: Settings, invocationKind: "task" | "eval"): boolean {
 	return [settings.grantAuthority(), settings].every(layers => {
 		const mode = cfgTaskPerCallModel.get(layers);
-		return mode === "on" || (mode === "eval" && invocationKind === "eval");
+		return mode === "any" || mode === "on" || (mode === "eval" && invocationKind === "eval");
 	});
+}
+
+/**
+ * Whether `task.perCallModel` admits any available authenticated chat model rather than only models
+ * explicitly named by operator roles, parent model, or trusted agent frontmatter. Project and
+ * subagent-injected layers can narrow `"any"` down to `"on"`/`"eval"`/`"off"` but never widen to it.
+ */
+export function perCallModelAllowAny(settings: Settings): boolean {
+	return [settings.grantAuthority(), settings].every(layers => cfgTaskPerCallModel.get(layers) === "any");
 }
 
 /**

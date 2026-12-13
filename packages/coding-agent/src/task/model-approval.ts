@@ -30,8 +30,9 @@ import {
 	resolveModelRoleValue,
 } from "../config/model-resolver";
 import { isKindRole } from "../config/model-roles";
+import { cfgDisabledProviders } from "../config/model-settings";
 import type { Settings } from "../config/settings";
-import { cfgTaskDisabledAgents, cfgTaskPerCallModelAllow } from "./settings";
+import { cfgTaskDisabledAgents, cfgTaskPerCallModelAllow, perCallModelAllowAny } from "./settings";
 
 /** A per-call model request could not be dispatched or restored. */
 export class PerCallModelError extends Error {
@@ -107,6 +108,13 @@ export function parentModelGrantPattern(model: Model<Api>): string | undefined {
 	return selector;
 }
 
+/** Compact per-provider summary of available chat models advertised under `task.perCallModel: "any"`. */
+export interface AvailableProviderModels {
+	provider: string;
+	models: string[];
+	omitted: number;
+}
+
 /** Operator-owned grant selectors, with bare role values resolved to exact selectors when a registry is supplied. */
 export interface PerCallModelAdvertisement {
 	roles: { role: string; patterns: string[] }[];
@@ -116,6 +124,10 @@ export interface PerCallModelAdvertisement {
 	 * so the own-model clause would name a model dispatch refuses.
 	 */
 	parentModelWithheld: boolean;
+	/** True when `task.perCallModel` is `"any"`, admitting any available authenticated chat model. */
+	allowAny?: boolean;
+	/** Available authenticated chat models grouped by provider when `allowAny` is true. */
+	availableProviders?: AvailableProviderModels[];
 }
 
 /**
@@ -191,8 +203,48 @@ function isCurrent(cached: ApprovalCacheKey | undefined, settings: Settings, reg
 
 type AdvertisedGrants = Omit<PerCallModelAdvertisement, "parentModelWithheld"> & { allowlists: string[][] };
 
-/** Whether startup prompt metadata must resolve a bare operator-granted model against the catalog. */
+const MAX_ADVERTISED_PROVIDERS = 12;
+const MAX_ADVERTISED_MODELS_PER_PROVIDER = 30;
+
+function disabledProvidersFor(settings: Settings): Set<string> {
+	return new Set([...cfgDisabledProviders.get(settings.grantAuthority()), ...cfgDisabledProviders.get(settings)]);
+}
+
+function collectAvailableProviders(
+	chat: Model<Api>[],
+	disabledProviders: ReadonlySet<string>,
+	allowlists: string[][],
+): AvailableProviderModels[] {
+	const grouped = new Map<string, Set<string>>();
+	for (const model of chat) {
+		if (disabledProviders.has(model.provider)) continue;
+		const identity = formatModelStringWithRouting(model);
+		if (!allowlistsAdmitIdentity(allowlists, identity)) continue;
+		const suffix = identity.startsWith(`${model.provider}/`) ? identity.slice(model.provider.length + 1) : model.id;
+		let ids = grouped.get(model.provider);
+		if (!ids) {
+			if (grouped.size >= MAX_ADVERTISED_PROVIDERS) continue;
+			ids = new Set();
+			grouped.set(model.provider, ids);
+		}
+		ids.add(suffix);
+	}
+	const result: AvailableProviderModels[] = [];
+	for (const [provider, ids] of grouped) {
+		const all = [...ids];
+		const shown = all.slice(0, MAX_ADVERTISED_MODELS_PER_PROVIDER);
+		result.push({
+			provider,
+			models: shown,
+			omitted: all.length - shown.length,
+		});
+	}
+	return result;
+}
+
+/** Whether startup prompt metadata must resolve available or bare operator-granted models against the catalog. */
 export function modelGrantAdvertisementNeedsCatalog(settings: Settings): boolean {
+	if (perCallModelAllowAny(settings)) return true;
 	return configuredRoleGrantPatterns(settings.grantAuthority()).some(({ patterns }) =>
 		patterns.some(pattern => !/[*?]/.test(pattern) && !pattern.includes("/")),
 	);
@@ -213,7 +265,17 @@ function advertisedGrants(
 	const authority = settings.grantAuthority();
 	const allowlists = perCallAllowlists(settings);
 	const [operatorAllow, liveAllow] = allowlists;
+	const allowAny = perCallModelAllowAny(settings);
 	let models: { chat: Model<Api>[]; catalog: Model<Api>[]; preferences: ModelMatchPreferences } | undefined;
+	const ensureModels = () => {
+		if (!registry) return undefined;
+		models ??= {
+			chat: registry.getAvailable("chat"),
+			catalog: registry.getAll(),
+			preferences: getModelMatchPreferences(authority),
+		};
+		return models;
+	};
 	const advertise = (pattern: string): string | undefined => {
 		if (/[*?]/.test(pattern)) return undefined;
 		if (pattern.includes("/")) {
@@ -222,13 +284,9 @@ function advertisedGrants(
 				? pattern
 				: undefined;
 		}
-		if (!registry) return undefined;
-		models ??= {
-			chat: registry.getAvailable("chat"),
-			catalog: registry.getAll(),
-			preferences: getModelMatchPreferences(authority),
-		};
-		const resolved = resolveGrantPattern(pattern, models.chat, models.catalog, models.preferences);
+		const loaded = ensureModels();
+		if (!loaded) return undefined;
+		const resolved = resolveGrantPattern(pattern, loaded.chat, loaded.catalog, loaded.preferences);
 		if (!resolved.model) return undefined;
 		const identity = formatModelStringWithRouting(resolved.model);
 		if (!allowlistsAdmitIdentity(allowlists, identity)) return undefined;
@@ -240,6 +298,12 @@ function advertisedGrants(
 		const selectors = [...new Set(patterns.map(advertise).filter(selector => selector !== undefined))];
 		return selectors.length > 0 ? [{ role, patterns: selectors }] : [];
 	});
+	const availableProviders = allowAny
+		? (() => {
+				const loaded = ensureModels();
+				return loaded ? collectAvailableProviders(loaded.chat, disabledProvidersFor(settings), allowlists) : [];
+			})()
+		: undefined;
 	return {
 		authority,
 		revision: settings.revision,
@@ -249,6 +313,8 @@ function advertisedGrants(
 			entry => allowlistsAdmitIdentity(allowlists, entry),
 		),
 		allowlists,
+		...(allowAny ? { allowAny: true } : undefined),
+		...(availableProviders && availableProviders.length > 0 ? { availableProviders } : undefined),
 	};
 }
 
@@ -274,6 +340,8 @@ export function getPerCallModelAdvertisement(
 		parentModelWithheld:
 			parentModel !== undefined &&
 			(parentPattern === undefined || !allowlistsAdmitIdentity(grants.allowlists, parentPattern)),
+		...(grants.allowAny ? { allowAny: true } : undefined),
+		...(grants.availableProviders ? { availableProviders: grants.availableProviders } : undefined),
 	};
 }
 
@@ -297,12 +365,16 @@ function perCallModelGrantPatterns(grants: PerCallModelGrants): string[] {
 
 /** Whether the configuration grants this model; the caller has already checked chat availability. */
 function computeGranted(
+	model: Model<Api>,
 	target: string,
 	grants: PerCallModelGrants,
 	chat: Model<Api>[],
 	catalog: Model<Api>[],
 ): boolean {
 	if (!allowlistsAdmitIdentity(perCallAllowlists(grants.settings), target)) return false;
+	if (perCallModelAllowAny(grants.settings)) {
+		return !disabledProvidersFor(grants.settings).has(model.provider);
+	}
 	return perCallModelGrantPatterns(grants).some(pattern => {
 		// Full-catalog literals win even when unavailable, so :low and [1m] never broaden a grant.
 		const exact = exactIdentity(pattern, catalog);
@@ -351,10 +423,20 @@ export function assertPerCallModelApproved(
 		) {
 			throw new PerCallModelUnavailableError(`Per-call model ${target} is not an available chat model.`);
 		}
-		granted = computeGranted(target, grants, chat, cache.catalog);
+		granted = computeGranted(model, target, grants, chat, cache.catalog);
 		cache.decisions.set(target, granted);
 	}
 	if (granted) return;
+	if (perCallModelAllowAny(grants.settings)) {
+		if (disabledProvidersFor(grants.settings).has(model.provider)) {
+			throw new PerCallModelError(
+				`Per-call model ${target} is not approved for agent "${grants.agentName}": provider "${model.provider}" is disabled in settings.`,
+			);
+		}
+		throw new PerCallModelError(
+			`Per-call model ${target} is not approved for agent "${grants.agentName}": it is not listed in task.perCallModelAllow.`,
+		);
+	}
 	const allowGuidance = perCallAllowlists(grants.settings).some(allow => allow.length > 0)
 		? " It must also be listed in task.perCallModelAllow."
 		: "";
