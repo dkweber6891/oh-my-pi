@@ -75,6 +75,8 @@
 
 ### Changed
 
+- Revised the default system prompt’s opening guidance on investigating bugs, preserving edits and presenting results.
+
 - OMP reads Codex, Claude and Antigravity quotas from local Autobuilder and continues when the service cannot provide a current budget.
 
 ### Fixed
