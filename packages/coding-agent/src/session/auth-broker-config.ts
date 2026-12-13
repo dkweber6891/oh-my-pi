@@ -53,6 +53,7 @@ import {
 	usageRefreshIntervalMs,
 } from "../config/model-settings";
 import { cfgRetryUsageReservePct } from "./settings";
+import { attachConfiguredTokenFiles } from "./external-token-files";
 
 export { type AuthBrokerClientConfig, getAuthBrokerTokenFilePath };
 
@@ -398,7 +399,7 @@ export async function discoverSessionAuthStorage(
 	const { settings, cwd, ...discoveryOptions } = options;
 	const effective = await resolveEffectiveSettings({ settings, cwd, agentDir });
 	applyUnpausedProviders(effective);
-	return discoverAuthStorage(agentDir, {
+	const storage = await discoverAuthStorage(agentDir, {
 		...discoveryOptions,
 		persistedSettings: readAuthSettings(persistedRoot(effective, agentDir)),
 		accountPolicies: discoveryOptions.accountPolicies ?? cfgAuthAccountPolicies.get(effective),
@@ -408,6 +409,8 @@ export async function discoverSessionAuthStorage(
 				discoveryOptions.authStorageOptions?.defaultReservePct ?? cfgRetryUsageReservePct.get(effective),
 		},
 	});
+	await attachConfiguredTokenFiles(storage, effective);
+	return storage;
 }
 
 /** Print the first retry of one startup to stderr; the retry is otherwise only in the log file. */

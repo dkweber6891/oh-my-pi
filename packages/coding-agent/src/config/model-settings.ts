@@ -123,6 +123,43 @@ export const cfgAuthUnpausedProviders = register({
 export const cfgOperatorUnpausedProviders = operatorValue(cfgAuthUnpausedProviders);
 effect(cfgOperatorUnpausedProviders, setUnpausedProviders);
 
+// External host CLI token files — read-only CredentialSources lending existing
+// Claude Code, Codex, and Antigravity OAuth tokens in memory (never copied into
+// agent.db or mutated on disk). Operator layers / env only so project configs
+// can never redirect credentials.
+export const cfgAuthTokenFilesEnabled = register({
+	id: "auth.tokenFiles.enabled",
+	type: "boolean",
+	default: true,
+	env: "OMP_TOKEN_FILES",
+});
+
+export const cfgAuthTokenFileClaude = register({
+	id: "auth.tokenFiles.claude",
+	type: "string",
+	default: "~/.claude/.credentials.json",
+	env: "OMP_CLAUDE_CREDENTIALS_FILE",
+});
+
+export const cfgAuthTokenFileCodex = register({
+	id: "auth.tokenFiles.codex",
+	type: "string",
+	default: "~/.codex/auth.json",
+	env: "OMP_CODEX_AUTH_FILE",
+});
+
+export const cfgAuthTokenFileAntigravity = register({
+	id: "auth.tokenFiles.antigravity",
+	type: "string",
+	default: "~/.gemini/antigravity-cli/antigravity-oauth-token",
+	env: "OMP_AGY_TOKEN_FILE",
+});
+
+export const cfgOperatorTokenFilesEnabled = operatorValue(cfgAuthTokenFilesEnabled);
+export const cfgOperatorTokenFileClaude = operatorValue(cfgAuthTokenFileClaude);
+export const cfgOperatorTokenFileCodex = operatorValue(cfgAuthTokenFileCodex);
+export const cfgOperatorTokenFileAntigravity = operatorValue(cfgAuthTokenFileAntigravity);
+
 export const cfgUsageRefreshInterval = register({
 	id: "usage.refreshInterval",
 	type: "enum",

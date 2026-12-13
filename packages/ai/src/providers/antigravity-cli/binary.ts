@@ -26,10 +26,12 @@ export function agyGeminiDir(): string {
 	return path.join(getAntigravityCliDir(), "gemini");
 }
 
-/** Resolves an existing override or installs agy; subsequent calls check for updates at most daily. */
+/** Resolves an existing override, a host `agy` on PATH, or installs agy; subsequent calls check for updates at most daily. */
 export async function resolveAgyBinary(fetchImpl: FetchImpl = fetch): Promise<string> {
 	const override = $env.PI_AGY_PATH;
 	if (override) return override;
+	const onPath = Bun.which("agy");
+	if (onPath) return onPath;
 	return ensureAgyInstalled(path.join(getAntigravityCliDir(), "bin"), fetchImpl);
 }
 
