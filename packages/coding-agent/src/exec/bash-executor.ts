@@ -70,22 +70,15 @@ import {
  * set: an empty value replaces a stale one inherited from a parent omp
  * process, since an env overlay cannot unset.
  */
-export function sessionShellEnv(session: {
-	id?: string | null;
-	file?: string | null;
-	model?: string;
-	subagent?: boolean;
-}): {
+export function sessionShellEnv(session: { id?: string | null; file?: string | null; model?: string }): {
 	PI_SESSION_ID: string;
 	PI_SESSION_FILE: string;
 	OMP_SESSION_MODEL: string;
-	OMP_SUBAGENT: string;
 } {
 	return {
 		PI_SESSION_ID: session.id ?? "",
 		PI_SESSION_FILE: session.file ?? "",
 		OMP_SESSION_MODEL: session.model ?? "",
-		OMP_SUBAGENT: session.subagent ? "1" : "0",
 	};
 }
 

@@ -1304,7 +1304,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				id: sessionId,
 				file: this.session.getSessionFile(),
 				model: this.session.getActiveModelString?.(),
-				subagent: (this.session.taskDepth ?? 0) > 0,
 			}),
 			// Membership tag for processes the call leaves running, scoped to this omp process
 			// (session-processes.ts).

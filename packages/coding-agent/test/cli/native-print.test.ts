@@ -41,7 +41,7 @@ it("routes ordinary print and piped prompts while retaining OMP protocols and to
 	}
 });
 
-it("uses the session model before the default and keeps blocked native routes out of children", () => {
+it("uses the session model before the default and permits native launches from child shells", () => {
 	expect(resolveNativePrintTarget(args, settings, registry, {})).toMatchObject({
 		backend: "codex",
 		id: "gpt-6.1-sol",
@@ -50,7 +50,12 @@ it("uses the session model before the default and keeps blocked native routes ou
 	expect(resolveNativePrintTarget(args, settings, registry, env).backend).toBe("claude-code");
 	const agy = parseArgs(["-p", "--model", "antigravity-cli/gemini-4-neon", "hello"]);
 	expect(resolveNativePrintTarget(agy, settings, registry, env).backend).toBe("antigravity");
-	expect(() => resolveNativePrintTarget(agy, settings, registry, { ...env, OMP_SUBAGENT: "1" })).toThrow(/blocked/);
+	expect(
+		resolveNativePrintTarget(args, settings, registry, {
+			OMP_SESSION_MODEL: "antigravity-cli/gemini-4-neon",
+			OMP_SUBAGENT: "1",
+		}).backend,
+	).toBe("antigravity");
 	expect(() => resolveNativePrintTarget(args, settings, registry, { OMP_NATIVE_PRINT_ACTIVE: "1" })).toThrow(
 		/Recursive/,
 	);

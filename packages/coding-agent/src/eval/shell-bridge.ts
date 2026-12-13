@@ -136,7 +136,6 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 				id: owningSessionId(session),
 				file: session.getSessionFile(),
 				model: session.getActiveModelString?.(),
-				subagent: (session.taskDepth ?? 0) > 0,
 			}),
 			PI_TOOL_CALL_ID: options.parentToolCallId ?? "",
 		},

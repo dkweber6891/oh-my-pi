@@ -187,6 +187,8 @@
 - Retrying a failed tool batch or cutting a failed turn after switching model presets no longer makes a later resume restore the old preset.
 - An SDK settings overlay bound to its own model preset no longer inherits roles from the parent session's preset that its preset leaves out.
 - SDK sessions created without `settings` each get their own settings, so switching the model preset in one no longer switches it in the others.
+- Native `omp -p` launches from a subagent shell can use Antigravity even when `task.blockedRoutes` restricts the subagent itself.
+
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript

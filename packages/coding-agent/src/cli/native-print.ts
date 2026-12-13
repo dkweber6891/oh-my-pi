@@ -6,7 +6,6 @@ import { getModelMatchPreferences, resolveCliModel, resolveConfiguredModelPatter
 import type { Settings } from "../config/settings";
 import { readLocalBudget } from "../session/local-budget";
 import { cfgSessionMaxCost } from "../session/settings";
-import { createSubagentModelGuard, PerCallModelError } from "../task/model-approval";
 import type { Args } from "./args";
 import { CliUsageError } from "./usage-error";
 
@@ -73,14 +72,6 @@ export function resolveNativePrintTarget(
 		preferences: getModelMatchPreferences(settings),
 	});
 	if (!model || error) throw new CliUsageError(error ?? "Cannot resolve the session default model.");
-	if (env.OMP_SUBAGENT === "1") {
-		try {
-			createSubagentModelGuard(settings)?.(model);
-		} catch (error) {
-			if (error instanceof PerCallModelError) throw new CliUsageError(error.message);
-			throw error;
-		}
-	}
 	const backend = nativeCliFor(model.provider);
 	if (!backend) throw new CliUsageError(`No native llm-launch backend for provider "${model.provider}".`);
 	return { backend: backend.backend, provider: model.provider, id: model.requestModelId ?? model.id };

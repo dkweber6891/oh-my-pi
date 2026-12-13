@@ -210,7 +210,8 @@ session's active model, then `modelRoles.default`. An explicit preset supplies
 its own default. Missing models and unsupported providers fail before launch.
 Supply one text prompt, optionally with stdin or text files. The launcher runs
 with tracing disabled. OMP prints only the final response and refuses recursive
-native launches.
+native launches. `task.blockedRoutes` applies to OMP-managed subagent model calls.
+A native `omp -p` launch from a subagent shell can still use Antigravity.
 
 Use `--mode text` to run a full OMP session without the TUI. Session resumes,
 structured output, explicit tool controls, custom prompts, extensions and cost
