@@ -11,6 +11,7 @@ import {
 import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { sonnet, spyComplete, textReply } from "./helpers/tagent2";
 
@@ -157,6 +158,30 @@ describe("summarization input budget", () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockRejectedValue(new Error("provider exploded"));
 		await expect(generateSummary(turns(12), model(40_000), 16_384, "test-key")).rejects.toThrow("provider exploded");
 		expect(spy).toHaveBeenCalledTimes(1);
+	});
+
+	test("shrinks windows when the provider returns an AssistantMessage flagged ContextOverflow without overflow wording", async () => {
+		let call = 0;
+		const accepted: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
+			const prompt = promptOf(context);
+			if (Buffer.byteLength(prompt, "utf8") > 150_000) {
+				return {
+					...textReply(""),
+					stopReason: "error",
+					errorMessage:
+						"Antigravity CLI conversation replay is 180594 bytes, above the 150000-byte limit. Compact the conversation or start a new session; the prompt was not sent.",
+					errorId: AIError.create(AIError.Flag.ContextOverflow),
+				};
+			}
+			accepted.push(prompt);
+			return textReply(`summary ${++call}`);
+		});
+		const summary = await generateSummary(turns(20), model(1_000_000), 16_384, "test-key");
+		expect(summary).toBe(`summary ${call}`);
+		expect(accepted.length).toBeGreaterThan(1);
+		expect(accepted[0]).toContain("turn 0");
+		expect(accepted.at(-1)).toContain("turn 19");
 	});
 });
 

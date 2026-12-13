@@ -4,11 +4,29 @@ import { appendFileSync, readFileSync, rmSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isRecord, openSqliteReader } from "@oh-my-pi/pi-utils";
-import type { AntigravityCliCheckpoint } from "../../types";
+import type { AntigravityCliCheckpoint, Message } from "../../types";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DIGEST = /^[0-9a-f]{64}$/;
 const FINGERPRINT_PREFIX = "v2:";
+const VALID_ROLES: Record<Message["role"], true> = {
+	user: true,
+	developer: true,
+	assistant: true,
+	toolResult: true,
+};
+
+/** Compact per-message checkpoint record persisted alongside a turn digest; omits message text. */
+export interface CheckpointEntry {
+	digest: string;
+	role: Message["role"];
+	toolResult?: { id: string; name: string; isError: boolean };
+}
+
+interface RecordedCheckpoint {
+	fingerprint: string;
+	entries?: CheckpointEntry[];
+}
 
 /** Store path of a validated ACP conversation UUID; never accepts path components. */
 export function conversationStorePath(geminiDir: string, id: string): string {
@@ -17,7 +35,12 @@ export function conversationStorePath(geminiDir: string, id: string): string {
 }
 
 /** Read and record a nonempty turn-end checkpoint bound to this exact transcript digest. */
-export function readConversationCheckpoint(geminiDir: string, id: string, digest: string): AntigravityCliCheckpoint {
+export function readConversationCheckpoint(
+	geminiDir: string,
+	id: string,
+	digest: string,
+	entries?: readonly CheckpointEntry[],
+): AntigravityCliCheckpoint {
 	if (!DIGEST.test(digest)) throw new Error("Invalid Antigravity CLI transcript digest");
 	const store = conversationStorePath(geminiDir, id);
 	const db = openSqliteReader(store);
@@ -34,8 +57,20 @@ export function readConversationCheckpoint(geminiDir: string, id: string, digest
 		db.close();
 	}
 	// Independent host metadata: agy's schema and source history remain untouched.
-	appendFileSync(`${store}.checkpoints`, `${JSON.stringify({ digest, checkpoint, fingerprint })}\n`, { mode: 0o600 });
+	const record = entries ? { digest, checkpoint, fingerprint, entries } : { digest, checkpoint, fingerprint };
+	appendFileSync(`${store}.checkpoints`, `${JSON.stringify(record)}\n`, { mode: 0o600 });
 	return checkpoint;
+}
+
+/** Read the persisted per-message checkpoint descriptors for a recorded checkpoint, if any. */
+export function readCheckpointEntries(
+	geminiDir: string,
+	id: string,
+	checkpoint: AntigravityCliCheckpoint,
+	digest: string,
+): readonly CheckpointEntry[] | undefined {
+	if (!UUID.test(id) || !DIGEST.test(digest)) return undefined;
+	return recordedCheckpoint(conversationStorePath(geminiDir, id), checkpoint, digest)?.entries;
 }
 
 /**
@@ -50,10 +85,11 @@ export function forkConversation(
 ): string {
 	assertCheckpoint(checkpoint);
 	const store = conversationStorePath(geminiDir, sourceId);
-	const fingerprint = recordedFingerprint(store, checkpoint, digest);
-	if (!DIGEST.test(digest) || !fingerprint) {
+	const recorded = recordedCheckpoint(store, checkpoint, digest);
+	if (!DIGEST.test(digest) || !recorded) {
 		throw new Error("Antigravity CLI checkpoint was not recorded for this transcript");
 	}
+	const { fingerprint, entries } = recorded;
 	const forkId = crypto.randomUUID();
 	const target = conversationStorePath(geminiDir, forkId);
 	try {
@@ -89,7 +125,8 @@ export function forkConversation(
 		} finally {
 			fork.close();
 		}
-		appendFileSync(`${target}.checkpoints`, `${JSON.stringify({ digest, checkpoint, fingerprint })}\n`, {
+		const forkRecord = entries ? { digest, checkpoint, fingerprint, entries } : { digest, checkpoint, fingerprint };
+		appendFileSync(`${target}.checkpoints`, `${JSON.stringify(forkRecord)}\n`, {
 			mode: 0o600,
 		});
 		return forkId;
@@ -122,7 +159,11 @@ function assertIdentity(db: Database, id: string): void {
 		throw new Error("Antigravity CLI conversation identity mismatch");
 }
 
-function recordedFingerprint(store: string, checkpoint: AntigravityCliCheckpoint, digest: string): string | undefined {
+function recordedCheckpoint(
+	store: string,
+	checkpoint: AntigravityCliCheckpoint,
+	digest: string,
+): RecordedCheckpoint | undefined {
 	let records: string;
 	try {
 		records = readFileSync(`${store}.checkpoints`, "utf8");
@@ -145,13 +186,41 @@ function recordedFingerprint(store: string, checkpoint: AntigravityCliCheckpoint
 				record.checkpoint.steps === checkpoint.steps &&
 				record.checkpoint.generations === checkpoint.generations &&
 				record.checkpoint.executions === checkpoint.executions
-			)
-				return record.fingerprint;
+			) {
+				const entries = parseCheckpointEntries(record.entries);
+				return entries ? { fingerprint: record.fingerprint, entries } : { fingerprint: record.fingerprint };
+			}
 		} catch {
 			/* An incomplete trailing record is not a checkpoint. */
 		}
 	}
 	return undefined;
+}
+
+function parseCheckpointEntries(raw: unknown): CheckpointEntry[] | undefined {
+	if (!Array.isArray(raw)) return undefined;
+	const entries: CheckpointEntry[] = [];
+	for (const item of raw) {
+		if (!isRecord(item) || typeof item.digest !== "string" || !DIGEST.test(item.digest)) return undefined;
+		if (typeof item.role !== "string" || !Object.hasOwn(VALID_ROLES, item.role)) return undefined;
+		let toolResult: CheckpointEntry["toolResult"];
+		if (item.toolResult !== undefined) {
+			if (
+				!isRecord(item.toolResult) ||
+				typeof item.toolResult.id !== "string" ||
+				typeof item.toolResult.name !== "string" ||
+				typeof item.toolResult.isError !== "boolean"
+			)
+				return undefined;
+			toolResult = { id: item.toolResult.id, name: item.toolResult.name, isError: item.toolResult.isError };
+		}
+		entries.push({
+			digest: item.digest,
+			role: item.role as Message["role"],
+			...(toolResult ? { toolResult } : {}),
+		});
+	}
+	return entries;
 }
 
 function prefixFingerprint(db: Database, checkpoint: AntigravityCliCheckpoint): string {

@@ -2,6 +2,7 @@
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
+import * as AIError from "../../error";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
@@ -13,6 +14,7 @@ import type {
 	UserMessage,
 } from "../../types";
 import { flattenFallbackMediaBlocks } from "../vision-guard";
+import type { CheckpointEntry } from "./conversation-store";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
@@ -44,6 +46,15 @@ export interface Ledger {
 /** New user-side input for agy. */
 export type InputMessage = UserMessage | DeveloperMessage;
 
+/** Optional checkpoint-entry lookup for verifying locally elided prefixes when restoring a checkpoint. */
+export interface PlanTurnOptions {
+	checkpointEntries?: (
+		conversationId: string,
+		checkpoint: AntigravityCliCheckpoint,
+		digest: string,
+	) => readonly LedgerEntry[] | undefined;
+}
+
 export type TurnPlan =
 	| { kind: "resume"; toolResult?: ToolResultMessage; input: InputMessage[] }
 	| {
@@ -56,7 +67,11 @@ export type TurnPlan =
 	| { kind: "fresh"; replay: Message[] };
 
 /** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
-export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
+export function planTurn(
+	messages: readonly Message[],
+	ledger: Ledger | undefined,
+	options?: PlanTurnOptions,
+): TurnPlan {
 	if (
 		ledger &&
 		messages.length > ledger.entries.length &&
@@ -80,7 +95,12 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
-		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
+		const prefix = messages.slice(0, index + 1);
+		if (transcriptDigest(prefix) !== payload.digest) {
+			const recorded = options?.checkpointEntries?.(payload.conversationId, payload.checkpoint, payload.digest);
+			if (!recorded || recorded.length !== prefix.length || !recorded.every((entry, i) => holds(entry, prefix[i]!)))
+				continue;
+		}
 		return {
 			kind: "restore",
 			conversationId: payload.conversationId,
@@ -90,6 +110,17 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		};
 	}
 	return { kind: "fresh", replay: [...messages] };
+}
+
+/** Compact persisted projection of `messages` for elision-tolerant checkpoint restoration. */
+export function checkpointEntries(messages: readonly Message[]): CheckpointEntry[] {
+	return messages.map(message => ({
+		digest: transcriptDigest([message]),
+		role: message.role,
+		...(message.role === "toolResult"
+			? { toolResult: { id: message.toolCallId, name: message.toolName, isError: message.isError } }
+			: {}),
+	}));
 }
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
@@ -198,8 +229,11 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
 	}
 	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+		throw AIError.attach(
+			new Error(
+				`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+			),
+			AIError.create(AIError.Flag.ContextOverflow),
 		);
 	}
 	return blocks;

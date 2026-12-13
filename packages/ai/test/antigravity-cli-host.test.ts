@@ -1,7 +1,10 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import {
 	AgyHost,
 	type AgyConnection,
@@ -12,7 +15,7 @@ import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-write
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
-import type { PromptResponse, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
+import type { ContentBlock, PromptResponse, Usage as AgyUsage } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, testModel } from "./helpers/uai2";
 
 interface FakeTimer {
@@ -132,9 +135,21 @@ it("rejects an oversized UTF-8 replay before starting a new conversation", async
 	});
 	try {
 		const history = assistantMessage([{ type: "text", text: "é".repeat(75_000) }], { stopReason: "stop" });
-		await expect(harness.step([user("earlier request"), history, user("latest request")], host)).rejects.toThrow(
-			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
-		);
+		let caught: unknown;
+		try {
+			await harness.step([user("earlier request"), history, user("latest request")], host);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		expect((caught as Error).message).toMatch(/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/);
+		const finalized = await AIError.finalize(caught, {
+			api: harness.model.api,
+			provider: harness.model.provider,
+			model: harness.model.id,
+		});
+		expect(AIError.is(finalized.id, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(AIError.is(finalized.id, AIError.Flag.PayloadRejected)).toBe(false);
 		expect(harness.sessions).toEqual([]);
 	} finally {
 		host.close();
@@ -515,6 +530,152 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 				totalTokens: 19_422 + 36_310,
 				reasoningTokens: 170,
 			});
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("detaches a parked tool call on model switch instead of replaying a large mid-turn transcript", async () => {
+		const harness = new Harness();
+		const otherModel = testModel("antigravity-acp", "antigravity-cli", "agy-test-other");
+		const prompts: ContentBlock[][] = [];
+		const host = new AgyHost(harness.geminiDir, {
+			schedule: harness.schedule,
+			startTransport: options => {
+				let cancelled = Promise.withResolvers<void>();
+				let calls = 0;
+				const connection: AgyConnection = {
+					signal: new AbortController().signal,
+					initialize: async () => ({ protocolVersion: 1 }),
+					newSession: async () => {
+						const sessionId = crypto.randomUUID();
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: [] };
+					},
+					loadSession: async () => ({ configOptions: [] }),
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => ({ configOptions: [] }),
+					prompt: async params => {
+						prompts.push(params.prompt);
+						if (++calls === 1) {
+							announce(options, params.sessionId, "t1");
+							void options.onCall("read", { path: "big" }, params.sessionId);
+							await cancelled.promise;
+							return { stopReason: "cancelled" };
+						}
+						harness.emitText(options, params.sessionId, "switched ok");
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => {
+						cancelled.resolve();
+						cancelled = Promise.withResolvers<void>();
+					},
+				};
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			// Prompt plus tool call stays live on one conversation; switching model while parked must detach and send
+			// only the late tool result rather than replaying >150 KB on a fresh conversation.
+			const messages: Message[] = [user("start")];
+			const parked = await step(host, messages);
+			messages.push(parked.output, readResult(parked, "x".repeat(40_000)), user("switch model now"));
+
+			const resumed = await step(host, messages, otherModel);
+			expect(harness.sessions).toHaveLength(1);
+			expect(resumed.output.stopReason).toBe("stop");
+			expect(resumed.output.content).toEqual([{ type: "text", text: "switched ok" }]);
+			expect(prompts).toHaveLength(2);
+			expect(prompts[1]?.some(block => block.type === "text" && block.text.includes("switch model now"))).toBe(true);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("restores a checkpoint after post-turn pruning on message override even when full history exceeds 150 KB", async () => {
+		const harness = new Harness();
+		const prompts: ContentBlock[][] = [];
+		const createStore = (sessionId: string) => {
+			const file = conversationStorePath(harness.geminiDir, sessionId);
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			const db = new Database(file);
+			try {
+				db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT)");
+				for (const table of ["steps", "parent_references", "gen_metadata", "executor_metadata"]) {
+					db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY, data TEXT)`);
+					db.run(`INSERT INTO ${table} VALUES (0, '${table} 0')`);
+				}
+				db.run("INSERT INTO trajectory_meta VALUES (?, ?)", [sessionId, crypto.randomUUID()]);
+			} finally {
+				db.close();
+			}
+		};
+		let turn = 0;
+		const host = new AgyHost(harness.geminiDir, {
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection: AgyConnection = {
+					signal: new AbortController().signal,
+					initialize: async () => ({ protocolVersion: 1 }),
+					newSession: async () => {
+						const sessionId = crypto.randomUUID();
+						createStore(sessionId);
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: [] };
+					},
+					loadSession: async params => {
+						harness.loadSessions.push(params.sessionId);
+						return { configOptions: [] };
+					},
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => ({ configOptions: [] }),
+					prompt: async params => {
+						prompts.push(params.prompt);
+						turn++;
+						if (turn === 1) {
+							announce(options, params.sessionId, "t1");
+							const mcpResult = await options.onCall("read", { path: "big" }, params.sessionId);
+							expect(mcpResult.isError).toBe(false);
+							harness.emitText(options, params.sessionId, "y".repeat(160_000));
+							return { stopReason: "end_turn" };
+						}
+						harness.emitText(options, params.sessionId, "override handled");
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => {},
+				};
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read big file")];
+			const toolStep = await step(host, messages);
+			messages.push(toolStep.output, readResult(toolStep, "x".repeat(5_000)));
+			const doneStep = await step(host, messages);
+			messages.push(doneStep.output);
+
+			// Post-turn pruning elides the earlier tool result, then the host is closed (simulating abort/restart)
+			// before a new override prompt arrives. Without elision-tolerant checkpoint restoration, this would
+			// fall back to a >160 KB fresh replay and fail with the 150,000-byte limit error.
+			messages[2] = {
+				...(messages[2] as ToolResultMessage),
+				content: [{ type: "text", text: "[Stale result elided]" }],
+				prunedAt: 1,
+			};
+			host.close();
+
+			const override = await step(host, [...messages, user("actually do this instead")]);
+			expect(override.output.stopReason).toBe("stop");
+			expect(override.output.content).toEqual([{ type: "text", text: "override handled" }]);
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.loadSessions).toHaveLength(1);
+			expect(prompts.at(-1)).toEqual([{ type: "text", text: "actually do this instead" }]);
 		} finally {
 			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });

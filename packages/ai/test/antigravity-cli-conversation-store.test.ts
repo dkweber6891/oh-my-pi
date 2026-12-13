@@ -4,8 +4,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	type CheckpointEntry,
 	conversationStorePath,
 	forkConversation,
+	readCheckpointEntries,
 	readConversationCheckpoint,
 } from "../src/providers/antigravity-cli/conversation-store";
 
@@ -72,5 +74,25 @@ describe("agy conversation store after agy exits", () => {
 		} finally {
 			fork.close();
 		}
+	});
+
+	it("persists compact checkpoint entries and carries them onto forked conversations", () => {
+		const state = liveStore();
+		const entries: CheckpointEntry[] = [
+			{ digest: "b".repeat(64), role: "user" },
+			{
+				digest: "c".repeat(64),
+				role: "toolResult",
+				toolResult: { id: "agy_1", name: "read", isError: false },
+			},
+			{ digest: "d".repeat(64), role: "assistant" },
+		];
+		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest, entries);
+		exitAgy(state);
+
+		expect(readCheckpointEntries(state.dir, state.id, checkpoint, digest)).toEqual(entries);
+
+		const forkId = forkConversation(state.dir, state.id, checkpoint, digest);
+		expect(readCheckpointEntries(state.dir, forkId, checkpoint, digest)).toEqual(entries);
 	});
 });

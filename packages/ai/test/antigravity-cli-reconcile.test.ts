@@ -1,9 +1,12 @@
 import { describe, expect, it } from "bun:test";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import {
+	checkpointEntries,
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
+	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
@@ -161,6 +164,68 @@ describe("antigravity-cli planTurn", () => {
 		messages[0] = user(replacement);
 		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
 	});
+
+	it("restores a checkpoint after local pruning or shaking on rewind/override, but reseeds on real edits", () => {
+		const fence = "```ts\nconst oldSource = true;\n```";
+		const conversationId = "11111111-1111-4111-8111-111111111111";
+		const checkpoint = { steps: 4, generations: 2, executions: 1 };
+		const baseMessages: Message[] = [
+			user(`check foo\n${fence}`),
+			assistantMessage([{ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "foo" } }]),
+			toolResultMessage("agy_1", "x".repeat(200)),
+			assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" }),
+		];
+		const digest = transcriptDigest(baseMessages);
+		const recordedLedger = ledgerEntries(baseMessages);
+		const persistedEntries = checkpointEntries(baseMessages);
+		const checkpointed: Message[] = [
+			...baseMessages.slice(0, 3),
+			assistantMessage([{ type: "text", text: "done" }], {
+				stopReason: "stop",
+				providerPayload: { type: "antigravityCli", conversationId, digest, checkpoint },
+			}),
+		];
+
+		// Post-turn pruning rewrites the earlier tool result: persisted checkpoint entries still restore.
+		const pruned = [...checkpointed];
+		pruned[2] = toolResultMessage("agy_1", "[Stale result elided]", { prunedAt: 1 });
+		const override = user("actually check bar instead");
+		expect(
+			planTurn([...pruned, override], undefined, {
+				checkpointEntries: () => persistedEntries,
+			}),
+		).toEqual({
+			kind: "restore",
+			conversationId,
+			digest,
+			checkpoint,
+			replay: [override],
+		});
+
+		// In-memory checkpoint ledger also tolerates shaken text alongside pruning.
+		const prunedAndShaken = [...pruned];
+		prunedAndShaken[0] = user("check foo\n[shaken ~10 tokens]");
+		expect(
+			planTurn([...prunedAndShaken, override], undefined, {
+				checkpointEntries: () => recordedLedger,
+			}),
+		).toEqual({
+			kind: "restore",
+			conversationId,
+			digest,
+			checkpoint,
+			replay: [override],
+		});
+
+		// A genuine edit to an earlier message must still reject the stale checkpoint and reseed.
+		const edited = [...checkpointed];
+		edited[0] = user("completely different earlier prompt");
+		expect(
+			planTurn([...edited, override], undefined, {
+				checkpointEntries: () => recordedLedger,
+			}).kind,
+		).toBe("fresh");
+	});
 });
 
 describe("antigravity-cli toolResultDelivery", () => {
@@ -225,5 +290,18 @@ describe("antigravity-cli replayPrompt", () => {
 
 		expect(blocks.at(-2)).toEqual({ type: "text", text: "</conversation-checkpoint>" });
 		expect(blocks.at(-1)).toEqual({ type: "text", text: "commit and push the changes" });
+	});
+
+	it("tags oversized replay errors with ContextOverflow (not PayloadRejected) so auto-compaction can recover", () => {
+		let caught: unknown;
+		try {
+			replayPrompt([user("a".repeat(160_000))]);
+		} catch (error) {
+			caught = error;
+		}
+		expect(caught).toBeInstanceOf(Error);
+		const id = AIError.classify(caught);
+		expect(AIError.is(id, AIError.Flag.ContextOverflow)).toBe(true);
+		expect(AIError.is(id, AIError.Flag.PayloadRejected)).toBe(false);
 	});
 });

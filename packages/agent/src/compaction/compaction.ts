@@ -690,9 +690,9 @@ function nativeCompactionEffort(model: Model, options: SummaryOptions): Effort |
  */
 function createSummarizationError(prefix: string, response: AssistantMessage): Error {
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
-	return response.errorStatus === undefined
-		? new Error(text)
-		: new AIError.ProviderHttpError(text, response.errorStatus);
+	const error =
+		response.errorStatus === undefined ? new Error(text) : new AIError.ProviderHttpError(text, response.errorStatus);
+	return response.errorId !== undefined ? AIError.attach(error, response.errorId) : error;
 }
 
 function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boolean {
@@ -915,7 +915,7 @@ const DEFAULT_SUMMARY_INPUT_WINDOW = 200_000;
  * Smallest conversation window worth retrying after a provider overflow.
  * Scaled down (never below 1k) for small-context summarizers.
  */
-const MIN_SUMMARY_INPUT_TOKENS = 16_384;
+const MIN_SUMMARY_INPUT_TOKENS = 4_096;
 
 /** Smallest window worth planning for `model`; below this, overflow recovery gives up. */
 function minSummaryInputTokens(model: Model): number {
@@ -2676,7 +2676,16 @@ async function generateTurnPrefixSummary(
 	);
 
 	if (response.stopReason === "error") {
-		throw createSummarizationError("Turn prefix summarization failed", response);
+		const error = createSummarizationError("Turn prefix summarization failed", response);
+		if (AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)) {
+			return generateSummary(messages, model, reserveTokens, apiKey, signal, undefined, undefined, {
+				...options,
+				remoteEndpoint: undefined,
+				promptOverride: TURN_PREFIX_SUMMARIZATION_PROMPT,
+				summaryMaxTokens: maxTokens,
+			});
+		}
+		throw error;
 	}
 	if (response.stopReason === "length") {
 		throw new Error(incompleteOutputError("Turn prefix summarization failed"));

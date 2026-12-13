@@ -39,12 +39,15 @@ import {
 	conversationStorePath,
 	deleteConversation,
 	forkConversation,
+	readCheckpointEntries,
 	readConversationCheckpoint,
 } from "./conversation-store";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
+	checkpointEntries,
 	inputBlocks,
 	type Ledger,
+	type LedgerEntry,
 	lateToolResultPrompt,
 	ledgerEntries,
 	planTurn,
@@ -62,6 +65,7 @@ const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
 // An idle, turn-free ACP process can always be relaunched and reload its disk history.
 const IDLE_STOP_MS = 10 * 60_000;
+const MAX_CHECKPOINT_LEDGERS = 16;
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
 // agy <1.5.14 streams its own retry attempts as a line of agent text; anchored so prose mentioning an API error stays text.
 const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt \d+\):[^\S\n]*([^\n]+)/;
@@ -191,6 +195,8 @@ export class AgyHost implements ProviderSessionState {
 	readonly #options: Required<AgyHostOptions>;
 	readonly #ownedConversations = new Set<string>();
 	readonly #exits = new Set<Promise<number>>();
+	/** Per-checkpoint ledgers captured at turn end so aborts and rewinds survive local elisions. */
+	readonly #checkpointLedgers = new Map<string, readonly LedgerEntry[]>();
 	#process: AgyProcess | undefined;
 	#conversation: Conversation | undefined;
 	#ledger: Ledger | undefined;
@@ -284,7 +290,12 @@ export class AgyHost implements ProviderSessionState {
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
-			let plan = planTurn(context.messages, this.#ledger);
+			const planOptions = {
+				checkpointEntries: (conversationId: string, checkpoint: AntigravityCliCheckpoint, digest: string) =>
+					this.#checkpointLedgers.get(`${conversationId}:${digest}`) ??
+					readCheckpointEntries(this.#geminiDir, conversationId, checkpoint, digest),
+			};
+			let plan = planTurn(context.messages, this.#ledger, planOptions);
 			const parkedTurnMoves =
 				this.#pending?.state !== "detached" &&
 				this.#pending !== undefined &&
@@ -292,11 +303,22 @@ export class AgyHost implements ProviderSessionState {
 					this.#conversation?.systemKey !== systemKey ||
 					this.#conversation.model !== model.id ||
 					this.#conversation.requestedEffort !== options.reasoning);
-			if (
-				plan.kind === "resume" &&
-				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending))
-			) {
-				plan = planTurn(context.messages, undefined);
+			if (plan.kind === "resume" && (!this.#conversation || (plan.toolResult && !this.#pending))) {
+				plan = planTurn(context.messages, undefined, planOptions);
+			}
+			if (plan.kind === "resume" && parkedTurnMoves && this.#pending) {
+				// Detach the parked MCP tool call instead of abandoning the live conversation:
+				// reloading/reconfiguring and delivering the result via lateToolResultPrompt avoids
+				// a mid-turn transcript replay that can exceed agy's replay byte limit.
+				try {
+					const pending = this.#pending;
+					this.#detach(pending, false);
+					if (pending.drain) await this.#setup(pending.drain);
+				} catch (error) {
+					if (step.controller.signal.aborted) throw error;
+					this.#stopProcess();
+					plan = planTurn(context.messages, undefined, planOptions);
+				}
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
@@ -424,6 +446,17 @@ export class AgyHost implements ProviderSessionState {
 		);
 		await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
 		this.#ownedConversations.clear();
+		this.#checkpointLedgers.clear();
+	}
+
+	#recordCheckpointLedger(conversationId: string, digest: string, entries: readonly LedgerEntry[]): void {
+		const key = `${conversationId}:${digest}`;
+		this.#checkpointLedgers.delete(key);
+		this.#checkpointLedgers.set(key, entries);
+		if (this.#checkpointLedgers.size > MAX_CHECKPOINT_LEDGERS) {
+			const oldest = this.#checkpointLedgers.keys().next().value;
+			if (oldest !== undefined) this.#checkpointLedgers.delete(oldest);
+		}
 	}
 
 	async #setup<T>(operation: Promise<T>): Promise<T> {
@@ -691,7 +724,7 @@ export class AgyHost implements ProviderSessionState {
 		return pending;
 	}
 
-	#detach(pending: PendingCall): void {
+	#detach(pending: PendingCall, failOnError = true): void {
 		if (this.#pending !== pending || pending.state !== "parked") return;
 		pending.expiry.cancel();
 		this.#dropQueued(errorOutput("Tool call cancelled before execution: the turn was interrupted."));
@@ -706,7 +739,8 @@ export class AgyHost implements ProviderSessionState {
 				),
 			);
 		});
-		void pending.drain.catch(error => this.#fail(error));
+		if (failOnError) void pending.drain.catch(error => this.#fail(error));
+		else void pending.drain.catch(() => undefined);
 	}
 
 	/** cancel() writes a notification; only the outstanding prompt's cancelled response acknowledges it. */
@@ -938,7 +972,12 @@ export class AgyHost implements ProviderSessionState {
 		let checkpoint: AntigravityCliCheckpoint | undefined;
 		if (response.stopReason === "end_turn") {
 			try {
-				checkpoint = readConversationCheckpoint(this.#geminiDir, turn.conversationId, digest);
+				checkpoint = readConversationCheckpoint(
+					this.#geminiDir,
+					turn.conversationId,
+					digest,
+					checkpointEntries(transcript),
+				);
 			} catch {
 				logger.debug("Antigravity CLI has no durable turn checkpoint; live continuation remains available");
 			}
@@ -949,7 +988,9 @@ export class AgyHost implements ProviderSessionState {
 			digest,
 			checkpoint,
 		});
-		this.#ledger = { entries: ledgerEntries(transcript) };
+		const entries = ledgerEntries(transcript);
+		if (checkpoint) this.#recordCheckpointLedger(turn.conversationId, digest, entries);
+		this.#ledger = { entries };
 		step.done.resolve();
 	}
 
