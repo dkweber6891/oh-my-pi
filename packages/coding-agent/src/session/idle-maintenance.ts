@@ -16,15 +16,18 @@ import idleRecapPrompt from "../prompts/system/recap-user.md" with { type: "text
 import { nextActionableTask } from "../tools/todo";
 import type { AgentSession } from "./agent-session";
 import type { AgentSessionEvent } from "./agent-session-events";
-import { evaluateIdleCompactionGate } from "./compaction";
+import { declaredPromptCacheTtlMs } from "./cache-warmer";
+import { evaluateIdleCompactionGate, type IdleCompactionGateDecision } from "./compaction";
 import {
-	cfgCompaction,
 	cfgCompactionIdleEnabled,
 	cfgCompactionIdleMethodOrder,
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
+	cfgCompactionModelIdleTimeouts,
 } from "./context-settings";
+import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { isSessionSettled, type SessionSettleState } from "./session-settle";
+import { cfgProvidersCacheRetention } from "./settings";
 
 /** Probes the owner of the session supplies. Both are re-read whenever work could start. */
 export interface IdleMaintenanceOptions {
@@ -56,7 +59,10 @@ export type IdleMaintenanceSession = SessionSettleState &
 		| "promptCacheEntry"
 		| "isSpotlightCompactionAvailable"
 		| "runEphemeralTurn"
-	>;
+	> & {
+		/** Public cache lifetime the active model declares for its next request's tier; times Auto idle compaction. */
+		getDeclaredPromptCacheTtlMs?: () => number | undefined;
+	};
 
 const RECAP_MIN_SECONDS = 1;
 const RECAP_MAX_SECONDS = 3600;
@@ -67,6 +73,9 @@ const cfgIdleCompaction = combine({
 	methodOrder: cfgCompactionIdleMethodOrder,
 	thresholdTokens: cfgCompactionIdleThresholdTokens,
 	timeoutSeconds: cfgCompactionIdleTimeoutSeconds,
+	modelTimeouts: cfgCompactionModelIdleTimeouts,
+	// Auto timing follows the tier the retention setting asks for.
+	cacheRetention: cfgProvidersCacheRetention,
 });
 
 /** Work the current stretch of activity still owes; each flag drops once its work has been done. */
@@ -139,7 +148,23 @@ export class IdleMaintenance {
 				this.#pending = { recap: priorMessageWasGenerated(event.messages), compaction: true };
 				this.#schedule();
 				break;
+			case "model_changed":
+				// The new model decides idle compaction afresh (persistence, cache window, per-model timeout);
+				// the recap is about the conversation, not the model, and keeps its timer or run.
+				this.rearmCompaction();
+				break;
 		}
+	}
+
+	/**
+	 * Re-evaluate the compaction timer alone for the current model and rebuilt context,
+	 * without restarting or cancelling a pending idle recap.
+	 */
+	rearmCompaction(): void {
+		if (this.#disposed || !this.#pending?.compaction) return;
+		// Blocked or not yet settled: the owner's refresh, the settling check or the due handler re-reads the model.
+		if (this.#isBlocked() || !this.#isSettled()) return;
+		this.#armCompaction();
 	}
 
 	#clearTimers(): void {
@@ -217,15 +242,10 @@ export class IdleMaintenance {
 	 * `smolscan`, `snapcompact`) skip the idle timer and run on cold resumption.
 	 */
 	#armCompaction(): void {
+		clearTimeout(this.#compactionTimer);
+		this.#compactionTimer = undefined;
 		if (!this.#pending?.compaction) return;
-		const decision = evaluateIdleCompactionGate({
-			mode: "idle-timer",
-			model: this.#session.model,
-			settings: cfgCompaction.get(this.#session.settings),
-			contextTokens: this.#contextTokens(),
-			promptCacheEntry: this.#session.promptCacheEntry,
-			spotlightAvailable: this.#session.isSpotlightCompactionAvailable(),
-		});
+		const decision = this.#evaluateCompaction();
 		if (!decision.shouldRun || decision.mode !== "idle-timer") return;
 		this.#compactionTimer = setTimeout(() => this.#onCompactionDue(), decision.delayMs);
 		this.#compactionTimer.unref?.();
@@ -242,19 +262,37 @@ export class IdleMaintenance {
 			return;
 		}
 		// Pruning or auth changes since arming may have moved the session out of the gate.
-		const decision = evaluateIdleCompactionGate({
-			mode: "idle-timer",
-			model: this.#session.model,
-			settings: cfgCompaction.get(this.#session.settings),
-			contextTokens: this.#contextTokens(),
-			promptCacheEntry: this.#session.promptCacheEntry,
-			spotlightAvailable: this.#session.isSpotlightCompactionAvailable(),
-		});
+		const decision = this.#evaluateCompaction();
 		if (!decision.shouldRun) return;
 		this.#complete(pending, "compaction");
 		this.#session
 			.runIdleCompaction({ methods: decision.methods, trigger: "idle-timer" })
 			.catch(error => logger.warn("Idle compaction failed", { error: String(error) }));
+	}
+
+	/** The idle-timer gate for the current model, under its per-model compaction settings and declared cache window. */
+	#evaluateCompaction(): IdleCompactionGateDecision {
+		const session = this.#session;
+		const model = session.model;
+		return evaluateIdleCompactionGate({
+			mode: "idle-timer",
+			model,
+			settings: resolveModelCompactionSettings(session.settings, model),
+			contextTokens: this.#contextTokens(),
+			promptCacheEntry: session.promptCacheEntry,
+			spotlightAvailable: session.isSpotlightCompactionAvailable(),
+			declaredCacheTtlMs: this.#declaredCacheTtlMs(),
+		});
+	}
+
+	/** The session's declared cache lifetime; without that probe, resolved from settings as a non-OAuth credential. */
+	#declaredCacheTtlMs(): number | undefined {
+		const session = this.#session;
+		if (session.getDeclaredPromptCacheTtlMs) return session.getDeclaredPromptCacheTtlMs();
+		const retention = cfgProvidersCacheRetention.get(session.settings);
+		return declaredPromptCacheTtlMs(session.model, {
+			cacheRetention: retention === "auto" ? undefined : retention,
+		});
 	}
 
 	#onRecapDue(): void {

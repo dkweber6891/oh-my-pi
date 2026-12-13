@@ -586,6 +586,7 @@ import {
 	type CacheWarmer,
 	type CacheWarmingMode,
 	type CacheWarmingStatus,
+	declaredPromptCacheTtlMs,
 	observedPromptCacheTier,
 	type PromptCacheChange,
 	type PromptCacheEntry,
@@ -3782,6 +3783,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextBreakdown: options => this.getContextBreakdown(options),
 			getContextUsage: options => this.getContextUsage(options),
 			getPromptCacheStatus: nowMs => this.getPromptCacheStatus(nowMs),
+			getDeclaredPromptCacheTtlMs: model => this.getDeclaredPromptCacheTtlMs(model),
 			isSpotlightCompactionAvailable: () => this.isSpotlightCompactionAvailable(),
 			offersSpotlightCompaction: () => this.offersSpotlightCompaction(),
 			shake: (mode, options) => this.shake(mode, options),
@@ -7495,6 +7497,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	get promptCacheEntry(): PromptCacheEntry | undefined {
 		return this.#cacheWarmer?.cacheEntry;
+	}
+
+	/**
+	 * The public prompt-cache lifetime `model` declares for the tier its next request would write
+	 * under the configured retention and credential, in milliseconds; undefined when it declares none
+	 * or caching is off. Times Auto idle compaction before any entry has been confirmed.
+	 */
+	getDeclaredPromptCacheTtlMs(model: Model | undefined = this.model): number | undefined {
+		if (!model?.promptCache) return undefined;
+		const retention = cfgProvidersCacheRetention.get(this.settings);
+		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
+		return declaredPromptCacheTtlMs(model, { cacheRetention: retention === "auto" ? undefined : retention }, isOAuth);
 	}
 
 	/**
@@ -16129,6 +16143,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		await this.#reconcileModelDependentState();
+
+		// Context rebuild across incompatible native compaction boundaries and model-dependent
+		// reconciliation happen after `model_changed` fires synchronously; re-evaluate idle compaction
+		// against the final context without disturbing any pending recap.
+		if (isChanging) {
+			this.#idleMaintenance?.rearmCompaction();
+		}
 	}
 
 	async #reconcileModelDependentState(): Promise<void> {

@@ -415,6 +415,7 @@ import {
 	cfgExpandThinkingBlocks,
 	cfgHideThinkingBlock,
 	cfgProseOnlyThinking,
+	cfgProvidersCacheRetention,
 	cfgTierAdvisor,
 } from "../session/settings";
 import { cfgCycleOrder, cfgModelRoles } from "../config/model-settings";
@@ -441,6 +442,7 @@ import {
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
+	cfgCompactionModelIdleTimeouts,
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
 	cfgCompactionReserveTokens,
@@ -553,6 +555,8 @@ const cfgLiveUiSettings = combine({
 	"compaction.idleThresholdTokens": cfgCompactionIdleThresholdTokens,
 	"compaction.idleMethodOrder": cfgCompactionIdleMethodOrder,
 	"compaction.idleTimeoutSeconds": cfgCompactionIdleTimeoutSeconds,
+	"compaction.modelIdleTimeouts": cfgCompactionModelIdleTimeouts,
+	"providers.cacheRetention": cfgProvidersCacheRetention,
 	"compaction.spotlightTargetTokens": cfgCompactionSpotlightTargetTokens,
 	"recap.enabled": cfgRecapEnabled,
 	"recap.idleSeconds": cfgRecapIdleSeconds,
@@ -3852,6 +3856,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				"compaction.idleThresholdTokens",
 				"compaction.idleMethodOrder",
 				"compaction.spotlightTargetTokens",
+				// The cold-resume timeout follows these (Auto reads the declared cache window).
+				"compaction.idleTimeoutSeconds",
+				"compaction.modelIdleTimeouts",
+				"providers.cacheRetention",
 				// The model's own trigger lowers the idle threshold for a pending switch.
 				"compaction.enabled",
 				"compaction.thresholdPercent",

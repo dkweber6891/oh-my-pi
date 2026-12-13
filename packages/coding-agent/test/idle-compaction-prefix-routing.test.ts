@@ -20,8 +20,11 @@ import {
 import * as spotlightAccess from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { type SpotlightSessionAccess, spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { withTimeout } from "@oh-my-pi/pi-utils";
-import { assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
+import { assistantMessage, sonnet, useSessionHarness, userMessage } from "./helpers/agent-session-8";
 
 const IDLE_TIMEOUT_MS = 60_000;
 function flushSettlingCheck(): Promise<void> {
@@ -682,6 +685,188 @@ describe("prefix-aware idle compaction routing", () => {
 		});
 		await entitled.probeAccess();
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", entitledEnv)).toBe("granted");
+	});
+
+	describe("model_changed while idle", () => {
+		const codex = (): Model =>
+			buildModel({
+				id: "gpt-5.5",
+				name: "Codex",
+				api: "openai-codex-responses",
+				provider: "openai-codex",
+				baseUrl: "https://chatgpt.com/backend-api",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: null,
+				maxTokens: null,
+			});
+		/** A sonnet variant under another id, so switching to it is a model change. */
+		const anthropicVariant = (id: string, promptCache?: Model["promptCache"]): Model => ({
+			...sonnet(),
+			id,
+			promptCache,
+		});
+
+		const idleSession = (model: Model | undefined, settings: Record<string, unknown> = {}) => {
+			const { session } = harness.create({
+				model,
+				settings: {
+					"compaction.idleEnabled": true,
+					"compaction.idleMethodOrder": ["soft"],
+					"compaction.idleThresholdTokens": 1,
+					...settings,
+				},
+			});
+			vi.spyOn(session, "getContextUsage").mockReturnValue({
+				tokens: 250_000,
+				contextWindow: 400_000,
+				percent: 62,
+			});
+			// Fixture models skip auth and registry metadata.
+			vi.spyOn(session.modelRegistry, "hasConfiguredAuth").mockReturnValue(true);
+			vi.spyOn(session.modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async model => model);
+			const runIdle = vi.spyOn(session, "runIdleCompaction").mockResolvedValue();
+			const maintenance = new IdleMaintenance(session, {});
+			return { session, runIdle, maintenance };
+		};
+
+		const settle = async (session: AgentSession) => {
+			vi.useFakeTimers();
+			session.agent.emitExternalEvent({ type: "agent_end", messages: [] });
+			await flushSettlingCheck();
+		};
+
+		it("arms the timer when switching from persistent Codex to Anthropic", async () => {
+			const { session, runIdle, maintenance } = idleSession(codex(), { "compaction.idleTimeoutSeconds": 60 });
+			try {
+				await settle(session);
+				vi.advanceTimersByTime(120_000);
+				expect(runIdle).not.toHaveBeenCalled();
+				await session.setModel(sonnet());
+				vi.advanceTimersByTime(59_999);
+				expect(runIdle).not.toHaveBeenCalled();
+				vi.advanceTimersByTime(1);
+				expect(runIdle).toHaveBeenCalledTimes(1);
+			} finally {
+				maintenance.dispose();
+			}
+		});
+
+		it("cancels the timer when switching from Anthropic to persistent Codex", async () => {
+			const { session, runIdle, maintenance } = idleSession(undefined, { "compaction.idleTimeoutSeconds": 60 });
+			try {
+				await settle(session);
+				await session.setModel(codex());
+				vi.advanceTimersByTime(600_000);
+				expect(runIdle).not.toHaveBeenCalled();
+			} finally {
+				maintenance.dispose();
+			}
+		});
+
+		it("re-arms Auto timing from the new model's declared cache window", async () => {
+			const { session, runIdle, maintenance } = idleSession(undefined, { "providers.cacheRetention": "short" });
+			try {
+				await settle(session);
+				await session.setModel(anthropicVariant("claude-window-test", { short: 1800 }));
+				// 90% of 30 minutes, less the 5s lead: 26m55s.
+				vi.advanceTimersByTime(1_614_999);
+				expect(runIdle).not.toHaveBeenCalled();
+				vi.advanceTimersByTime(1);
+				expect(runIdle).toHaveBeenCalledTimes(1);
+			} finally {
+				maintenance.dispose();
+			}
+		});
+
+		it("re-evaluates idle compaction after setModel rebuilds history across an incompatible compaction boundary", async () => {
+			const { session } = harness.create({
+				model: codex(),
+				settings: {
+					"compaction.idleEnabled": true,
+					"compaction.idleMethodOrder": ["soft"],
+					"compaction.idleThresholdTokens": 100_000,
+					"compaction.idleTimeoutSeconds": 60,
+				},
+			});
+			// Before history rebuild, context appears below threshold; once setModel replaces messages,
+			// context rises above threshold and idle compaction must arm after the rebuild.
+			let rebuilt = false;
+			vi.spyOn(session, "getContextUsage").mockImplementation(() => ({
+				tokens: rebuilt ? 250_000 : 10_000,
+				contextWindow: 400_000,
+				percent: rebuilt ? 62 : 2,
+			}));
+			const originalReplace = session.agent.replaceMessages.bind(session.agent);
+			vi.spyOn(session.agent, "replaceMessages").mockImplementation(messages => {
+				rebuilt = true;
+				originalReplace(messages);
+			});
+			// Force readsOtherCompaction path: append a Codex server-compaction entry unreadable by Claude.
+			const firstKeptId = session.sessionManager.appendMessage(userMessage("earlier context"));
+			session.sessionManager.appendCompaction("codex compacted", undefined, firstKeptId, 250_000, {
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: "openai-codex",
+						replacementHistory: [],
+						compactionItem: { type: "compaction", encrypted_content: "enc" },
+					},
+				},
+			});
+			const runIdle = vi.spyOn(session, "runIdleCompaction").mockResolvedValue();
+			session.enableIdleMaintenance();
+			try {
+				await settle(session);
+				await session.setModel(sonnet());
+				expect(rebuilt).toBe(true);
+				vi.advanceTimersByTime(59_999);
+				expect(runIdle).not.toHaveBeenCalled();
+				vi.advanceTimersByTime(1);
+				expect(runIdle).toHaveBeenCalledTimes(1);
+			} finally {
+				// session.dispose() handled by harness
+			}
+		});
+
+		it("cancels the timer when the new model's modelIdleTimeouts entry is off", async () => {
+			const { session, runIdle, maintenance } = idleSession(undefined, {
+				"compaction.idleTimeoutSeconds": 60,
+				"compaction.modelIdleTimeouts": { "anthropic/claude-off-test": "off" },
+			});
+			try {
+				await settle(session);
+				await session.setModel(anthropicVariant("claude-off-test"));
+				vi.advanceTimersByTime(600_000);
+				expect(runIdle).not.toHaveBeenCalled();
+			} finally {
+				maintenance.dispose();
+			}
+		});
+
+		it("keeps a pending recap timer across the switch", async () => {
+			const { session, maintenance } = idleSession(undefined, {
+				"compaction.idleTimeoutSeconds": 60,
+				"recap.enabled": true,
+				"recap.idleSeconds": 120,
+			});
+			const reply = assistantMessage("finished the task");
+			session.agent.replaceMessages([userMessage("task"), reply]);
+			const recap = vi
+				.spyOn(session, "runEphemeralTurn")
+				.mockResolvedValue({ replyText: "", assistantMessage: assistantMessage("") });
+			try {
+				vi.useFakeTimers();
+				session.agent.emitExternalEvent({ type: "agent_end", messages: [reply] });
+				await flushSettlingCheck();
+				vi.advanceTimersByTime(30_000);
+				await session.setModel(anthropicVariant("claude-recap-test"));
+				vi.advanceTimersByTime(90_000);
+				expect(recap).toHaveBeenCalledTimes(1);
+			} finally {
+				maintenance.dispose();
+			}
+		});
 	});
 
 	it("arms the idle timer for the next warm-prefix method when spotlight is 1st pref but unavailable", async () => {

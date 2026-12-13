@@ -120,7 +120,91 @@ describe("idle compaction gate", () => {
 
 	it("clamps the configured delay for short or missing entries", () => {
 		expect(computeIdleCompactionDelayMs({ tier: "short", touchedAt: nowMs, ttlMs: 300_000 }, 10, nowMs)).toBe(60_000);
-		expect(computeIdleCompactionDelayMs(undefined, 7200, nowMs)).toBe(3_600_000);
+		expect(computeIdleCompactionDelayMs(undefined, 7200, nowMs)).toBe(7_200_000);
+		expect(computeIdleCompactionDelayMs(undefined, 86_400, nowMs)).toBe(86_400_000);
+		expect(computeIdleCompactionDelayMs(undefined, 100_000, nowMs)).toBe(86_400_000);
+	});
+
+	describe("Auto (-1) timing from the model's public cache window", () => {
+		const auto: CompactionSettings = { ...settings, idleTimeoutSeconds: -1 };
+
+		it("schedules ahead of a live entry's refresh for both tiers", () => {
+			// 90% of 5 minutes is 270s; refresh 270s after the touch, less the 5s lead.
+			const short = { tier: "short", touchedAt: nowMs - 100_000, ttlMs: 300_000 } as const;
+			expect(computeIdleCompactionDelayMs(short, -1, nowMs)).toBe(165_000);
+			const long = { tier: "long", touchedAt: nowMs - 100_000, ttlMs: 3_600_000 } as const;
+			expect(computeIdleCompactionDelayMs(long, -1, nowMs)).toBe(3_135_000);
+			// A live entry outranks the declared window.
+			expect(computeIdleCompactionDelayMs(short, -1, nowMs, { declaredCacheTtlMs: 1_800_000 })).toBe(165_000);
+			expect(evaluateIdleCompactionGate({ ...timer, settings: auto, promptCacheEntry: short })).toMatchObject({
+				shouldRun: true,
+				delayMs: 165_000,
+			});
+		});
+
+		it("falls back to the declared lifetime without a live entry, then to 300s", () => {
+			const expired = { tier: "short", touchedAt: nowMs - 400_000, ttlMs: 300_000 } as const;
+			// 30-minute window: refresh at 1620s, less the 5s lead.
+			expect(computeIdleCompactionDelayMs(expired, -1, nowMs, { declaredCacheTtlMs: 1_800_000 })).toBe(1_615_000);
+			expect(computeIdleCompactionDelayMs(undefined, -1, nowMs, { declaredCacheTtlMs: 300_000 })).toBe(265_000);
+			expect(evaluateIdleCompactionGate({ ...timer, settings: auto, declaredCacheTtlMs: 43_200_000 })).toMatchObject(
+				{ shouldRun: true, delayMs: 38_875_000 },
+			);
+			expect(computeIdleCompactionDelayMs(undefined, -1, nowMs)).toBe(300_000);
+			expect(computeIdleCompactionDelayMs(expired, 0, nowMs, { declaredCacheTtlMs: 0 })).toBe(300_000);
+			expect(evaluateIdleCompactionGate({ ...timer, settings: auto })).toMatchObject({ delayMs: 300_000 });
+			// A refresh-missed entry is already known cold even before its nominal TTL lapses:
+			// do not fire immediately against it; fall back to the declared/default idle window.
+			const missed = { tier: "short", touchedAt: nowMs - 280_000, ttlMs: 300_000, refreshMissed: true } as const;
+			expect(computeIdleCompactionDelayMs(missed, -1, nowMs, { declaredCacheTtlMs: 300_000 })).toBe(265_000);
+			expect(computeIdleCompactionDelayMs(missed, -1, nowMs)).toBe(300_000);
+		});
+
+		it("a pinned per-model delay beats a live long entry; an unpinned explicit one does not", () => {
+			const long = { tier: "long", touchedAt: nowMs - 100_000, ttlMs: 3_600_000 } as const;
+			expect(computeIdleCompactionDelayMs(long, 600, nowMs, { pinned: true })).toBe(600_000);
+			expect(computeIdleCompactionDelayMs(long, 600, nowMs)).toBe(3_135_000);
+			const pinned: CompactionSettings = { ...settings, idleTimeoutSeconds: 120, idleTimeoutPinned: true };
+			expect(evaluateIdleCompactionGate({ ...timer, settings: pinned, promptCacheEntry: long })).toMatchObject({
+				shouldRun: true,
+				delayMs: 120_000,
+			});
+		});
+
+		it("a per-model off entry disables idle compaction", () => {
+			const off: CompactionSettings = { ...settings, idleEnabled: false };
+			expect(evaluateIdleCompactionGate({ ...timer, settings: off })).toEqual({
+				shouldRun: false,
+				reason: "disabled",
+			});
+			expect(evaluateIdleCompactionGate({ ...resume, settings: off })).toEqual({
+				shouldRun: false,
+				reason: "disabled",
+			});
+		});
+
+		it("cold resume waits out the declared lifetime, else 300s", () => {
+			const input = { ...resume, settings: auto, declaredCacheTtlMs: 1_800_000 };
+			expect(evaluateIdleCompactionGate({ ...input, lastAssistantTimestamp: nowMs - 1_799_999 })).toEqual({
+				shouldRun: false,
+				reason: "below-timeout",
+			});
+			expect(evaluateIdleCompactionGate({ ...input, lastAssistantTimestamp: nowMs - 1_800_000 })).toMatchObject({
+				shouldRun: true,
+				coldReason: "idle-timeout",
+			});
+			const undeclared = { ...resume, settings: auto };
+			expect(evaluateIdleCompactionGate({ ...undeclared, lastAssistantTimestamp: nowMs - 299_999 })).toEqual({
+				shouldRun: false,
+				reason: "below-timeout",
+			});
+			expect(evaluateIdleCompactionGate(undeclared)).toMatchObject({ shouldRun: true, coldReason: "idle-timeout" });
+			// An explicit timeout ignores the declared lifetime.
+			expect(evaluateIdleCompactionGate({ ...resume, declaredCacheTtlMs: 1_800_000 })).toMatchObject({
+				shouldRun: true,
+				coldReason: "idle-timeout",
+			});
+		});
 	});
 
 	it("skips non-user turns and still-warm entries even after the timeout", () => {

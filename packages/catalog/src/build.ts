@@ -90,7 +90,10 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 	const priority = catalog.priority;
 	if (typeof priority === "number") model.priority = priority;
 	const promptCache = objectPayload(catalog.promptCache);
-	if (promptCache !== undefined) {
+	const isNonOfficialOpenAI =
+		(model.api === "openai-responses" || model.api === "openai-completions") &&
+		!(model.compat && "officialEndpoint" in model.compat && model.compat.officialEndpoint === true);
+	if (promptCache !== undefined && !isNonOfficialOpenAI) {
 		const short = numberField(promptCache, "short");
 		const long = numberField(promptCache, "long");
 		model.promptCache = {

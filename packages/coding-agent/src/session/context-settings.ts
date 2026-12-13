@@ -2,6 +2,7 @@ import {
 	type AgentCompactionThresholdOverride,
 	validateModelCompactionThresholds,
 } from "../config/compaction-threshold";
+import { type ModelIdleTimeoutOverride, validateModelIdleTimeouts } from "../config/idle-compaction-timeout";
 import { combine, register, type SettingValueOf } from "../config/registry";
 import {
 	COMPACTION_METHOD_CHOICES,
@@ -12,6 +13,7 @@ import { SHAPE_VARIANT_NAMES } from "@oh-my-pi/snapcompact";
 
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_MODEL_COMPACTION_THRESHOLDS: Record<string, AgentCompactionThresholdOverride> = {};
+const EMPTY_MODEL_IDLE_TIMEOUTS: Record<string, ModelIdleTimeoutOverride> = {};
 
 export const cfgWorkspaceAdditionalDirectories = register({
 	id: "workspace.additionalDirectories",
@@ -399,25 +401,48 @@ export const cfgCompactionIdleThresholdTokens = register({
 	},
 });
 
+/**
+ * Idle compaction delay in seconds. `-1` (Auto) times it from the active model's
+ * public prompt-cache window: just ahead of a live entry's refresh, else ahead of
+ * the refresh its declared lifetime implies, else 300s. A positive value is a fixed
+ * delay (60s–24h); a confirmed 1h entry still moves it ahead of that entry's refresh.
+ */
 export const cfgCompactionIdleTimeoutSeconds = register({
 	id: "compaction.idleTimeoutSeconds",
 	type: "number",
-	default: 300,
+	default: -1,
 	ui: {
 		tab: "context",
 		group: "Compaction",
 		label: "Idle Compaction Delay",
 		description:
-			"Seconds to wait while idle before compacting; with a 1-hour prompt cache, compaction instead runs just before the cache expires",
+			"Seconds to wait while idle before compacting; Auto runs just before the active model's public prompt-cache window expires (5 minutes when it declares none)",
 		options: [
+			// Stored as -1, like the Default choices of the compaction thresholds.
+			{ value: "-1", label: "Auto", description: "Just before the model's prompt-cache window expires" },
 			{ value: "60", label: "1 minute" },
 			{ value: "120", label: "2 minutes" },
 			{ value: "300", label: "5 minutes" },
 			{ value: "600", label: "10 minutes" },
 			{ value: "1800", label: "30 minutes" },
 			{ value: "3600", label: "1 hour" },
+			{ value: "43200", label: "12 hours" },
+			{ value: "86400", label: "24 hours" },
 		],
 	},
+});
+
+/**
+ * Per-model idle compaction timing for the models they match: `provider/model-id`
+ * exactly, else the longest `…*` prefix. `"auto"` follows the model's public cache
+ * window, `"off"` disables idle compaction, and seconds (`1800`) or a duration
+ * (`"90s"`, `"30m"`, `"12h"`) pin the delay even over a live cache entry.
+ */
+export const cfgCompactionModelIdleTimeouts = register({
+	id: "compaction.modelIdleTimeouts",
+	type: "record",
+	default: EMPTY_MODEL_IDLE_TIMEOUTS,
+	validate: validateModelIdleTimeouts,
 });
 
 export const cfgCompactionSupersedeReads = register({
@@ -494,9 +519,14 @@ export const cfgCompaction = combine({
 /**
  * Configured compaction policy ({@link cfgCompaction}). `baseWindowTokens` is
  * never configured directly: a `compaction.modelThresholds` token entry sets it
- * for its model (see `applyModelCompactionThreshold`).
+ * for its model (see `applyModelCompactionThreshold`). Likewise
+ * `idleTimeoutPinned`: a `compaction.modelIdleTimeouts` seconds entry sets it
+ * (see `applyModelIdleTimeout`).
  */
-export type CompactionSettings = SettingValueOf<typeof cfgCompaction> & { baseWindowTokens?: number };
+export type CompactionSettings = SettingValueOf<typeof cfgCompaction> & {
+	baseWindowTokens?: number;
+	idleTimeoutPinned?: boolean;
+};
 
 // Experimental: snapcompact inline imaging (transient, per-request; never persisted)
 export const cfgSnapcompactSystemPrompt = register({

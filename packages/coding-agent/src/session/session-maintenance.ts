@@ -102,7 +102,7 @@ import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
-import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
+import { type CacheBridgeEstimate, type CacheBridgeOutcome, declaredPromptCacheTtlMs } from "./cache-warmer";
 import {
 	canUseRemoteCompaction,
 	type CompactionAvailabilityContext,
@@ -176,7 +176,7 @@ import {
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
-import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity } from "./settings";
+import { cfgProvidersCacheRetention, cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity } from "./settings";
 
 export type CompactionCheckResult = Readonly<{
 	continuationScheduled: boolean;
@@ -657,6 +657,8 @@ export interface SessionMaintenanceHost {
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
 	/** Prompt-cache status for the active model (used by the shared cold-resumption idle gate). */
 	getPromptCacheStatus(nowMs?: number): PromptCacheStatus | undefined;
+	/** Public cache lifetime `model` (the active one when omitted) declares for its next request's tier; times Auto. */
+	getDeclaredPromptCacheTtlMs?(model?: Model): number | undefined;
 	/** Whether Spotlight compaction has policy permission, Stencil auth, and no active denial. */
 	isSpotlightCompactionAvailable(): boolean;
 	/** Whether Spotlight is known to serve the session's Stencil account; probes it in the background while unknown. */
@@ -3663,7 +3665,15 @@ export class SessionMaintenance {
 				: {}),
 			promptCacheStatus: this.#host.getPromptCacheStatus(),
 			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
+			declaredCacheTtlMs: this.#declaredPromptCacheTtlMs(model),
 		});
+	}
+
+	/** The host's declared cache lifetime for `model`; without that probe, resolved from settings as a non-OAuth credential. */
+	#declaredPromptCacheTtlMs(model: Model): number | undefined {
+		if (this.#host.getDeclaredPromptCacheTtlMs) return this.#host.getDeclaredPromptCacheTtlMs(model);
+		const retention = cfgProvidersCacheRetention.get(this.#host.settings);
+		return declaredPromptCacheTtlMs(model, { cacheRetention: retention === "auto" ? undefined : retention });
 	}
 
 	/** Preview the deferred cold-resume or model-switch compaction queued for the next user turn, if any. */

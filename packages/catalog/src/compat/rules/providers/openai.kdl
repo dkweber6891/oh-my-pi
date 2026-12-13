@@ -13,6 +13,57 @@ provider "openai" {
 		models "gpt-6.3-astra*" {
 			supports-video-read #true
 		}
+		// Prompt-cache entry lifetimes per retention tier, in seconds; feeds the
+		// coding agent's idle compaction and cache warmer.
+		// https://developers.openai.com/api/docs/guides/prompt-caching#summary-of-model-differences
+		// - Other earlier models (e.g. `gpt-4o*`, `o1`, `o3`): `in_memory` only
+		//   (typically 5–10m inactive → 5m conservative lower bound).
+		// - Extended-retention allowlist below: `in_memory` (5m) or `24h`
+		//   (typically ~30m active, up to 24h max, not a 24h minimum).
+		// - `gpt-5.5` / `gpt-5.5-pro`: `24h` mode only (typically ~30m).
+		// - GPT-5.6+: `prompt_cache_options.ttl` guaranteed minimums of `30m`
+		//   (default) and `12h` (Responses long retention).
+		prompt-cache {
+			short 300
+		}
+		models "gpt-5.4" "gpt-5.4-20*" "gpt-5.2" "gpt-5.2-20*" "gpt-5.1-codex-max*" "gpt-5.1" "gpt-5.1-20*" \
+			"gpt-5.1-codex" "gpt-5.1-codex-20*" "gpt-5.1-codex-mini*" "gpt-5.1-chat-latest" "gpt-5" "gpt-5-20*" \
+			"gpt-5-codex*" "gpt-4.1" "gpt-4.1-20*" {
+			prompt-cache {
+				short 300
+				long 1800
+			}
+		}
+		revision "=5.5" {
+			prompt-cache {
+				short 1800
+				long 1800
+			}
+		}
+		revision ">=5.6 <10" {
+			prompt-cache {
+				short 1800
+				long 43200
+			}
+		}
+	}
+	// Chat Completions accepts only the default retention: pre-5.6 `in_memory`
+	// (5m conservative lower bound), `gpt-5.5*` `24h`-only (~30m typical), and
+	// GPT-5.6+ `30m` (`12h` is Responses-only).
+	on-api "openai-completions" {
+		prompt-cache {
+			short 300
+		}
+		revision "=5.5" {
+			prompt-cache {
+				short 1800
+			}
+		}
+		revision ">=5.6 <10" {
+			prompt-cache {
+				short 1800
+			}
+		}
 	}
 	kind-apis {
 		embedding "openai-embeddings"
@@ -267,5 +318,22 @@ provider "openai" {
 		prompt-cache-breakpoint-ttl "30m"
 		supports-prompt-cache-breakpoints #true
 		supports-sampling-params #false
+	}
+	// Daybreak aliases ride the 5.6-gen cache lifetimes; see the class "openai"
+	// rules above.
+	on-api "openai-responses" {
+		models "daybreak-blue-latest" "daybreak-red-latest" {
+			prompt-cache {
+				short 1800
+				long 43200
+			}
+		}
+	}
+	on-api "openai-completions" {
+		models "daybreak-blue-latest" "daybreak-red-latest" {
+			prompt-cache {
+				short 1800
+			}
+		}
 	}
 }

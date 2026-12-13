@@ -1,15 +1,22 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cache-persistent";
+import {
+	IDLE_COMPACTION_DEFAULT_SECONDS,
+	IDLE_COMPACTION_MAX_SECONDS,
+	IDLE_COMPACTION_MIN_SECONDS,
+} from "../../config/idle-compaction-timeout";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
 import { getCacheWarmingDelayMs, type PromptCacheEntry } from "../cache-warmer";
 import type { CompactionSettings } from "../context-settings";
 import { resolveIdleCompactionPlan } from "./registry";
 import type { CompactionMethod } from "./types";
 
-/** Shortest configured idle interval, independent of cache expiry. */
-export const IDLE_COMPACTION_MIN_SECONDS = 60;
-/** Longest configured idle interval. */
-export const IDLE_COMPACTION_MAX_SECONDS = 3600;
+export {
+	IDLE_COMPACTION_DEFAULT_SECONDS,
+	IDLE_COMPACTION_MAX_SECONDS,
+	IDLE_COMPACTION_MIN_SECONDS,
+} from "../../config/idle-compaction-timeout";
+
 /** Start warm-prefix compaction this far ahead of the scheduled cache refresh. */
 export const IDLE_COMPACTION_CACHE_LEAD_MS = 5_000;
 
@@ -20,6 +27,11 @@ export type IdleCompactionGateInput = {
 	contextTokens: number;
 	nowMs?: number;
 	spotlightAvailable?: boolean;
+	/**
+	 * Lifetime the active model publicly declares for the tier its next request writes
+	 * (`declaredPromptCacheTtlMs`); times Auto (`idleTimeoutSeconds <= 0`) without a live entry.
+	 */
+	declaredCacheTtlMs?: number;
 } & (
 	| { mode: "idle-timer"; promptCacheEntry?: PromptCacheEntry }
 	| {
@@ -63,19 +75,52 @@ function idleTimeoutMs(seconds: number): number {
 	return Math.max(IDLE_COMPACTION_MIN_SECONDS, Math.min(IDLE_COMPACTION_MAX_SECONDS, seconds)) * 1000;
 }
 
-/** Aim ahead of a live long-tier entry's next refresh; short or expired entries use the configured idle delay. */
+/** Delay until `entry`'s next warming refresh less the lead, if it is still live and unmissed at `nowMs`. */
+function liveEntryDelayMs(entry: PromptCacheEntry | undefined, nowMs: number): number | undefined {
+	if (!entry || entry.refreshMissed === true || entry.touchedAt + entry.ttlMs <= nowMs) return undefined;
+	const refreshDelayMs = getCacheWarmingDelayMs(entry.ttlMs);
+	if (refreshDelayMs === undefined) return undefined;
+	return Math.max(0, entry.touchedAt + refreshDelayMs - IDLE_COMPACTION_CACHE_LEAD_MS - nowMs);
+}
+
+/**
+ * Delay before warm-prefix idle compaction.
+ *
+ * - Pinned (a per-model `compaction.modelIdleTimeouts` seconds entry): that delay, whatever the cache.
+ * - Auto (`timeoutSeconds <= 0`): ahead of a live entry's next refresh (either tier); else ahead of the
+ *   refresh a fresh entry under the model's declared lifetime would get; else the 300s default.
+ * - Explicit global seconds: ahead of a live long-tier entry's next refresh, else the configured delay.
+ */
 export function computeIdleCompactionDelayMs(
 	promptCacheEntry: PromptCacheEntry | undefined,
 	timeoutSeconds: number,
 	nowMs = Date.now(),
+	options?: { declaredCacheTtlMs?: number; pinned?: boolean },
 ): number {
-	if (promptCacheEntry?.tier === "long" && promptCacheEntry.touchedAt + promptCacheEntry.ttlMs > nowMs) {
-		const refreshDelayMs = getCacheWarmingDelayMs(promptCacheEntry.ttlMs);
-		if (refreshDelayMs !== undefined) {
-			return Math.max(0, promptCacheEntry.touchedAt + refreshDelayMs - IDLE_COMPACTION_CACHE_LEAD_MS - nowMs);
+	if (options?.pinned && timeoutSeconds > 0) return idleTimeoutMs(timeoutSeconds);
+	if (timeoutSeconds <= 0) {
+		const liveDelayMs = liveEntryDelayMs(promptCacheEntry, nowMs);
+		if (liveDelayMs !== undefined) return liveDelayMs;
+		const declared = options?.declaredCacheTtlMs;
+		if (declared !== undefined && declared > 0) {
+			const refreshDelayMs = getCacheWarmingDelayMs(declared);
+			if (refreshDelayMs !== undefined) return Math.max(0, refreshDelayMs - IDLE_COMPACTION_CACHE_LEAD_MS);
 		}
+		return idleTimeoutMs(IDLE_COMPACTION_DEFAULT_SECONDS);
+	}
+	if (promptCacheEntry?.tier === "long") {
+		const liveDelayMs = liveEntryDelayMs(promptCacheEntry, nowMs);
+		if (liveDelayMs !== undefined) return liveDelayMs;
 	}
 	return idleTimeoutMs(timeoutSeconds);
+}
+
+/** How long since the last reply before a returning user turn counts as cold. */
+function coldResumeTimeoutMs(settings: CompactionSettings, declaredCacheTtlMs: number | undefined): number {
+	if (settings.idleTimeoutSeconds > 0) return idleTimeoutMs(settings.idleTimeoutSeconds);
+	return declaredCacheTtlMs !== undefined && declaredCacheTtlMs > 0
+		? declaredCacheTtlMs
+		: idleTimeoutMs(IDLE_COMPACTION_DEFAULT_SECONDS);
 }
 
 /** Determine whether idle compaction should be armed now or run on this returning user turn. */
@@ -100,7 +145,10 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 			shouldRun: true,
 			mode: input.mode,
 			methods: plan.warmPrefixMethods,
-			delayMs: computeIdleCompactionDelayMs(input.promptCacheEntry, settings.idleTimeoutSeconds, input.nowMs),
+			delayMs: computeIdleCompactionDelayMs(input.promptCacheEntry, settings.idleTimeoutSeconds, input.nowMs, {
+				declaredCacheTtlMs: input.declaredCacheTtlMs,
+				pinned: settings.idleTimeoutPinned,
+			}),
 			contextTokens,
 			thresholdTokens: runAtTokens,
 		};
@@ -120,7 +168,8 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 		coldReason = kind;
 	} else if (
 		input.lastAssistantTimestamp !== undefined &&
-		(input.nowMs ?? Date.now()) - input.lastAssistantTimestamp >= idleTimeoutMs(settings.idleTimeoutSeconds)
+		(input.nowMs ?? Date.now()) - input.lastAssistantTimestamp >=
+			coldResumeTimeoutMs(settings, input.declaredCacheTtlMs)
 	) {
 		coldReason = "idle-timeout";
 	} else {

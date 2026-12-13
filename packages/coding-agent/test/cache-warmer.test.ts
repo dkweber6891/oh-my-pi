@@ -20,6 +20,7 @@ import {
 	type CacheWarmingStrategy,
 	type CacheWarmStream,
 	capCacheWarmingMode,
+	declaredPromptCacheTtlMs,
 	getCacheWarmingDelayMs,
 	isReplayable,
 	type PromptCacheChange,
@@ -298,6 +299,58 @@ describe("cache warming scheduling math", () => {
 		expect(lifetimeOf(converse, { cacheRetention: "long" })).toBe(300_000);
 		converse.compat.supportsLongPromptCacheRetention = true;
 		expect(lifetimeOf(converse, { cacheRetention: "long" })).toBe(3_600_000);
+	});
+
+	test("an explicit OpenAI Responses prompt-cache ttl decides the tier over cacheRetention", () => {
+		const model = makeModel<"openai-responses">({
+			id: "gpt-5.6",
+			name: "GPT-5.6",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			promptCache: { short: 1800, long: 43_200 },
+		});
+		model.compat.supportsPromptCacheBreakpoints = true;
+		const twelveHours = { cacheRetention: "short", promptCache: { mode: "implicit", ttl: "12h" } } as const;
+		const thirtyMinutes = { cacheRetention: "long", promptCache: { mode: "implicit", ttl: "30m" } } as const;
+		expect(resolvePromptCacheTier(model, twelveHours)).toBe("long");
+		expect(lifetimeOf(model, twelveHours)).toBe(43_200_000);
+		expect(resolvePromptCacheTier(model, thirtyMinutes)).toBe("short");
+		expect(lifetimeOf(model, thirtyMinutes)).toBe(1_800_000);
+		// Caching off still writes nothing, whatever the ttl.
+		expect(resolvePromptCacheTier(model, { ...twelveHours, cacheRetention: "none" })).toBeUndefined();
+		// Without breakpoint support the provider sends no ttl: retention decides.
+		model.compat.supportsPromptCacheBreakpoints = false;
+		expect(resolvePromptCacheTier(model, twelveHours)).toBe("short");
+		expect(resolvePromptCacheTier(model, thirtyMinutes)).toBe("long");
+		// On a custom endpoint with neither breakpoint nor long-retention support, long downgrades to short.
+		model.compat.supportsLongPromptCacheRetention = false;
+		expect(resolvePromptCacheTier(model, thirtyMinutes)).toBe("short");
+
+		// A sparse promptCache override (short only) still keeps wire long retention when transport supports it,
+		// while reporting no declared long lifetime instead of misapplying the short override.
+		const bedrockSparse = makeModel<"bedrock-converse-stream">({
+			id: "us.anthropic.claude-opus-5-5",
+			api: "bedrock-converse-stream",
+			provider: "amazon-bedrock",
+			baseUrl: BEDROCK,
+			promptCacheConfig: { short: 90 },
+		});
+		bedrockSparse.compat.supportsLongPromptCacheRetention = true;
+		expect(resolvePromptCacheTier(bedrockSparse, { cacheRetention: "long" })).toBe("long");
+		expect(declaredPromptCacheTtlMs(bedrockSparse, { cacheRetention: "long" })).toBeUndefined();
+		expect(declaredPromptCacheTtlMs(bedrockSparse, { cacheRetention: "short" })).toBe(90_000);
+
+		// OpenAI Chat Completions does not support long retention, so long falls back to the short window.
+		const completions = makeModel<"openai-completions">({
+			id: "gpt-6-luna",
+			api: "openai-completions",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			promptCache: { short: 1800 },
+		});
+		expect(resolvePromptCacheTier(completions, { cacheRetention: "long" })).toBe("short");
+		expect(declaredPromptCacheTtlMs(completions, { cacheRetention: "long" })).toBe(1_800_000);
 	});
 
 	test("rejects budget-based reasoning replays on Converse but preserves adaptive and effort models", () => {

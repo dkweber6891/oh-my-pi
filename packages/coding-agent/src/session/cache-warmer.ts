@@ -168,6 +168,15 @@ function supportsLongCacheRetention(model: Model<Api>): boolean {
 			compat.supportsLongPromptCacheRetention === true
 		);
 	}
+	if (model.api === "openai-responses") {
+		return (
+			compat !== undefined &&
+			(("supportsPromptCacheBreakpoints" in compat && compat.supportsPromptCacheBreakpoints === true) ||
+				("supportsLongPromptCacheRetention" in compat && compat.supportsLongPromptCacheRetention === true))
+		);
+	}
+	// OpenAI Chat Completions rejects 12h and does not forward 24h long retention.
+	if (model.api === "openai-completions") return false;
 	return true;
 }
 
@@ -178,16 +187,38 @@ function supportsLongCacheRetention(model: Model<Api>): boolean {
  * OAuth subscriber seats write 1h entries where the model supports them.
  * `resolveCacheRetention` keeps an explicit option or `PI_CACHE_RETENTION`
  * ahead of that fallback.
+ *
+ * Mirrors the OpenAI Responses provider's `prompt_cache_options.ttl` too: on an
+ * endpoint with prompt-cache breakpoints, an explicit `promptCache.ttl` decides
+ * the lifetime over `cacheRetention` (`12h` long, `30m` short).
  */
 export function resolvePromptCacheTier(
 	model: Model<Api>,
-	options: SimpleStreamOptions | undefined,
+	options: Pick<SimpleStreamOptions, "cacheRetention" | "promptCache"> | undefined,
 	isOAuthToken = false,
 ): PromptCacheTier | undefined {
 	const longByDefault = isOAuthToken && model.api === "anthropic-messages" && supportsLongCacheRetention(model);
 	const retention = resolveCacheRetention(options?.cacheRetention, longByDefault ? "long" : "short");
 	if (retention === "none") return undefined;
-	return retention === "long" && !supportsLongCacheRetention(model) ? "short" : retention;
+	const requested = explicitResponsesCacheTier(model, options) ?? retention;
+	return requested === "long" && !supportsLongCacheRetention(model) ? "short" : requested;
+}
+
+/** The tier an explicit `promptCache.ttl` selects on an OpenAI Responses endpoint with prompt-cache breakpoints. */
+function explicitResponsesCacheTier(
+	model: Model<Api>,
+	options: Pick<SimpleStreamOptions, "promptCache"> | undefined,
+): PromptCacheTier | undefined {
+	if (model.api !== "openai-responses") return undefined;
+	const compat = model.compat;
+	if (
+		compat === undefined ||
+		!("supportsPromptCacheBreakpoints" in compat) ||
+		compat.supportsPromptCacheBreakpoints !== true
+	)
+		return undefined;
+	const ttl = options?.promptCache?.ttl;
+	return ttl === "12h" ? "long" : ttl === "30m" ? "short" : undefined;
 }
 
 /**
@@ -196,6 +227,23 @@ export function resolvePromptCacheTier(
  */
 export function promptCacheTtlMs(model: Model<Api>, tier: PromptCacheTier): number {
 	return (model.promptCache?.[tier] ?? ASSUMED_PROMPT_CACHE_TTL_SECONDS) * 1000;
+}
+
+/**
+ * The publicly declared `promptCache` lifetime of the tier `model`'s next request would write, in
+ * milliseconds. Undefined when the model declares no windows, caching is off, or that tier has no
+ * declared lifetime: unlike {@link promptCacheTtlMs}, nothing is assumed.
+ */
+export function declaredPromptCacheTtlMs(
+	model: Model<Api> | undefined,
+	options: Pick<SimpleStreamOptions, "cacheRetention" | "promptCache"> | undefined,
+	isOAuthToken = false,
+): number | undefined {
+	if (!model?.promptCache) return undefined;
+	const tier = resolvePromptCacheTier(model, options, isOAuthToken);
+	if (tier === undefined) return undefined;
+	const seconds = model.promptCache[tier];
+	return seconds !== undefined && seconds > 0 ? seconds * 1000 : undefined;
 }
 
 /**
@@ -426,6 +474,8 @@ export interface PromptCacheEntry {
 	tier: PromptCacheTier;
 	/** How long the provider keeps the entry after it was last touched. */
 	ttlMs: number;
+	/** Set when the latest warm refresh returned neither cache reads nor writes, so the prefix is known cold. */
+	refreshMissed?: boolean;
 }
 
 /**
@@ -621,7 +671,12 @@ export class CacheWarmer {
 	get cacheEntry(): PromptCacheEntry | undefined {
 		const entry = this.confirmedEntry;
 		if (!entry || entry.change !== undefined) return undefined;
-		return { touchedAt: entry.touchedAt, tier: entry.tier, ttlMs: entry.ttlMs };
+		return {
+			touchedAt: entry.touchedAt,
+			tier: entry.tier,
+			ttlMs: entry.ttlMs,
+			...(entry.refreshMissed ? { refreshMissed: true } : {}),
+		};
 	}
 
 	/** {@link cacheEntry} whether or not the conversation still matches it; undefined until a response reports cache usage. */
