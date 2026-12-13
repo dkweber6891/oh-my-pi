@@ -329,6 +329,8 @@ export interface ToolSession {
 	allowRestrictedExtensionTools?: boolean;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
+	/** Check this session's route policy before a tool makes a separate model request. */
+	assertModelRoute?: (model: Model) => void;
 	/**
 	 * This session is a `/tan` fork. Its wait guidance keeps waiting while the
 	 * assignment is blocked on a job or service, instead of steering it away

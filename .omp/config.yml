@@ -1,0 +1,2 @@
+task:
+  blockedRoutes: [antigravity-cli, google-antigravity, antigravity-acp]

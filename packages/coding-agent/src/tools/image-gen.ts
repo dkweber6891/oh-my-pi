@@ -255,8 +255,10 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 			const skipped: string[] = [];
 			const offline = cfgOffline.get(effectiveSettings);
 			const activeProvider = ctx.model?.provider;
-			const authenticated = async (model: Model) =>
-				isAuthenticated(await registry.getApiKey(model, sessionId, { signal: requestSignal }));
+			const authenticated = async (model: Model) => {
+				ctx.assertModelRoute?.(model);
+				return isAuthenticated(await registry.getApiKey(model, sessionId, { signal: requestSignal }));
+			};
 			let inputImages: ImageGenerationRequest["inputImages"];
 			for (const model of candidates) {
 				const label = `${model.provider}/${model.id}`;

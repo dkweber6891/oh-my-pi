@@ -525,6 +525,7 @@ import {
 	cfgSnapcompactToolResults,
 	cfgWorkspaceAdditionalDirectories,
 } from "./session/context-settings";
+import { createSubagentModelGuard } from "./task/model-approval";
 import {
 	cfgTaskBatch,
 	cfgTaskCrossInstance,
@@ -1549,7 +1550,11 @@ function registerEvalCleanup(): void {
 	postmortem.register("python-cleanup", disposeAllKernelSessions);
 }
 
-export function customToolToDefinition(tool: CustomTool, sourcePath?: string): ToolDefinition {
+export function customToolToDefinition(
+	tool: CustomTool,
+	sourcePath?: string,
+	assertModelRoute?: CustomToolContext["assertModelRoute"],
+): ToolDefinition {
 	const definition: ToolDefinition & { [TOOL_DEFINITION_MARKER]: true } = {
 		name: tool.name,
 		label: tool.label,
@@ -1577,7 +1582,7 @@ export function customToolToDefinition(tool: CustomTool, sourcePath?: string): T
 		legacyName: tool.legacyName,
 		sourcePath,
 		execute: (toolCallId, params, signal, onUpdate, ctx) =>
-			tool.execute(toolCallId, params, onUpdate, createCustomToolContext(ctx), signal),
+			tool.execute(toolCallId, params, onUpdate, { ...createCustomToolContext(ctx), assertModelRoute }, signal),
 		onSession: tool.onSession ? (event, ctx) => tool.onSession?.(event, createCustomToolContext(ctx)) : undefined,
 		renderCall: tool.renderCall,
 		renderResult: tool.renderResult
@@ -2364,6 +2369,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Agent identity and rule/custom-tool discovery depend only on options/cwd/agentDir;
 	// kick off their filesystem scans in parallel with the other independent discoveries.
 	const isSubagentSession = (options.taskDepth ?? 0) > 0 || Boolean(options.parentTaskPrefix);
+	const guardChildModel = isSubagentSession ? createSubagentModelGuard(settings) : undefined;
+	const assertDispatchModel = guardChildModel
+		? (model: Model) => {
+				guardChildModel(model);
+				options.assertDispatchModel?.(model);
+			}
+		: options.assertDispatchModel;
 	const agentKind: AgentKind = isSubagentSession ? SUB_AGENT_RULE_NAME : MAIN_AGENT_RULE_NAME;
 	// Visuals (Mermaid, SVG figures, table charts) are drawn only in the top-level TUI transcript.
 	const tuiTranscript = options.tuiTranscript === true && !isSubagentSession;
@@ -3013,6 +3025,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return session ? session.prewalkOwnsTodo : prewalk !== undefined || deferredPrewalk !== undefined;
 			},
 			taskDepth: options.taskDepth ?? 0,
+			assertModelRoute: guardChildModel,
 			tanFork: options.tanFork === true,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			sessionManager,
@@ -4215,12 +4228,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 
 		if (model) {
+			guardChildModel?.(model);
 			const selectedModel = model;
 			const refreshedModel = await logger.time("refreshInitialModelMetadata", () =>
 				modelRegistry.refreshSelectedModelMetadata(selectedModel),
 			);
 			if (refreshedModel !== selectedModel) {
 				model = refreshedModel;
+				guardChildModel?.(model);
 				adoptThinkingForModel(refreshedModel);
 			}
 		}
@@ -4500,7 +4515,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			for (const tool of wanted) {
 				if (toolRegistry.has(tool.name)) continue;
-				const definition = customToolToDefinition(tool);
+				const definition = customToolToDefinition(tool, undefined, guardChildModel);
 				const [adapted] = wrapRegisteredTools(
 					[{ definition, extensionPath: "<sdk>", sourceInfo: extensionToolSourceInfo(definition, "<sdk>") }],
 					extensionRunner,
@@ -5480,7 +5495,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
 						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
 						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-						disableServerSideFallback: options.disableServerSideFallback,
+						disableServerSideFallback: guardChildModel !== undefined || options.disableServerSideFallback,
 					}),
 					currentCostGate,
 				),
@@ -5493,6 +5508,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// sessions in one process each keep their own policy.
 		const secretWireNumbers = new SecretWireNumbers();
 		const settingsAwareStreamFn: StreamFn = (streamModel, context, streamOptions) => {
+			guardChildModel?.(streamModel);
 			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
 				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
 			}
@@ -5636,7 +5652,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
 				mainRequestProvider = undefined;
-				options.assertDispatchModel?.(streamModel);
+				assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
 				const refusal = currentCostGate()?.check();
@@ -6040,7 +6056,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			agent,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
-			assertDispatchModel: options.assertDispatchModel,
+			assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,

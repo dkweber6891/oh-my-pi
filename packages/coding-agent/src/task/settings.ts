@@ -390,7 +390,11 @@ export const cfgTaskPerCallModel = register({
 		options: [
 			{ value: "off", label: "Off", description: "Reject `model` on task items and eval agent()/workpool()" },
 			{ value: "eval", label: "Eval only", description: "Accept `model` in eval agent() and workpool() only" },
-			{ value: "on", label: "On", description: "Accept operator-granted `model` on task items and in eval agent()/workpool()" },
+			{
+				value: "on",
+				label: "On",
+				description: "Accept operator-granted `model` on task items and in eval agent()/workpool()",
+			},
 			{
 				value: "any",
 				label: "Any available",
@@ -439,6 +443,20 @@ function validatePerCallModelAllow(value: unknown): void {
 		);
 	}
 }
+
+export const cfgTaskBlockedRoutes = register({
+	id: "task.blockedRoutes",
+	type: "array",
+	default: [] as string[],
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Blocked Subagent Routes",
+		editor: "json",
+		description:
+			"Provider IDs, provider types or API IDs unavailable to child sessions. Top-level sessions are unaffected.",
+	},
+});
 
 export const cfgTaskPerCallModelAllow = register({
 	id: "task.perCallModelAllow",

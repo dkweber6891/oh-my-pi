@@ -438,6 +438,40 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		if (row.contextWindow) expect(session.model?.contextWindow).toBe(row.contextWindow);
 	});
 
+	test("a blocked child route remains available to the parent but cannot be inherited on auth fallback", async () => {
+		const settings = Settings.isolated({ task: { blockedRoutes: ["anthropic"] } });
+		const env = authed(["anthropic"]);
+		vi.spyOn(env.modelRegistry, "getApiKey").mockImplementation(async requested =>
+			requested.provider === "anthropic" ? "test-key" : undefined,
+		);
+		const { session } = await start({ ...env, settings, model: sonnet() });
+		expect(modelKey(session.model)).toBe(SONNET);
+		await expect(
+			start({
+				...env,
+				settings,
+				extensions: [providerExtension],
+				taskDepth: 1,
+				modelPattern: RUNTIME,
+				modelPatternParentFallback: SONNET,
+			}),
+		).rejects.toThrow(/blocked by task.blockedRoutes/);
+	});
+
+	test("a nested worker can use Gemini directly but cannot switch to a blocked backend or transport", async () => {
+		const settings = Settings.isolated({ task: { blockedRoutes: ["antigravity-cli", "antigravity-acp"] } });
+		const model = getBundledModel("google", "gemini-2.5-flash");
+		const { session } = await start({ ...authed(["google"]), settings, taskDepth: 2, model });
+		expect(modelKey(session.model)).toBe("google/gemini-2.5-flash");
+		const dispatch = async (candidate: Model) => session.agent.streamFn(candidate, { messages: [] });
+		await expect(dispatch({ ...sonnet(), provider: "alias", providerType: "antigravity-cli" })).rejects.toThrow(
+			/blocked by task.blockedRoutes/,
+		);
+		await expect(dispatch({ ...sonnet(), provider: "gateway", api: "antigravity-acp" })).rejects.toThrow(
+			/blocked by task.blockedRoutes/,
+		);
+	});
+
 	test("lets a child task spawn a model agent inherited from its parent", async () => {
 		const bundledTask = getBundledAgent("task");
 		if (!bundledTask) throw new Error("Expected bundled task agent");

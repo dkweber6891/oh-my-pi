@@ -482,6 +482,7 @@ async function executeCompletion(
 	for (const [index, candidate] of candidates.entries()) {
 		if (index > 0 && retriesUsed >= maxRetries) break;
 		model = candidate.model;
+		session.assertModelRoute?.(model);
 		// The session's cost cap covers completions a cell makes, attempt by attempt.
 		const refusal = session.costGate?.check();
 		if (refusal) throw new ToolError(refusal.message);
@@ -513,6 +514,7 @@ async function executeCompletion(
 				{
 					apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
 					signal,
+					disableServerSideFallback: session.assertModelRoute ? true : undefined,
 					reasoning: candidate.reasoning,
 					disableReasoning: candidate.disableReasoning,
 					toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,

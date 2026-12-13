@@ -131,6 +131,7 @@ export async function askImageQuestion(
 	}
 
 	const { model, selectedPattern } = resolved;
+	session.assertModelRoute?.(model);
 	const useSessionKey = cfgImagesQuestionRouting.get(session.settings) === "active" && session.getApiKey;
 	if (!useSessionKey && !session.modelRegistry) {
 		throw new ToolError("Model registry is unavailable for image questions.");
@@ -187,6 +188,7 @@ export async function askImageQuestion(
 				],
 			},
 			{
+				disableServerSideFallback: session.assertModelRoute ? true : undefined,
 				apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
 				signal: effectiveSignal,
 				reasoning,

@@ -617,6 +617,19 @@ describe("project settings and per-call grants", () => {
 		).not.toContain("openrouter");
 	});
 
+	it("a project cannot reopen an operator-blocked parent route by allowing any model", async () => {
+		const settings = await load(
+			{ task: { perCallModel: "any", blockedRoutes: ["openrouter"] } },
+			{ task: { blockedRoutes: ["mock"] } },
+		);
+		const grants = { settings, agentName: "worker" };
+		expect(approved(sonnet, grants)).toBe(false);
+		expect(approved(target, grants)).toBe(false);
+		const advertised = getPerCallModelAdvertisement(settings, sonnet, registry);
+		expect(advertised.parentModelWithheld).toBe(true);
+		expect(advertised.availableProviders?.map(group => group.provider) ?? []).not.toContain("openrouter");
+	});
+
 	it("drops the frontmatter grant of an agent the project disables", async () => {
 		const settings = await load({}, { task: { disabledAgents: ["worker"] } });
 		const grants = { settings, agentName: "worker", agentSource: "user" as const, agentModel: ["mock/target"] };

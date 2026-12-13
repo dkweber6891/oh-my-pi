@@ -86,6 +86,8 @@ export interface CustomToolAPI {
  * Provides access to session state and model information.
  */
 export interface CustomToolContext {
+	/** Check this session's route policy before a tool makes a separate model request. */
+	assertModelRoute?: (model: Model) => void;
 	/** Session manager (read-only) */
 	sessionManager: ReadonlySessionManager;
 	/** Model registry - use for API key resolution and model retrieval */

@@ -155,6 +155,15 @@ const input = [{ data: PNG_DATA, mime_type: "image/png" }];
 describe("imageGenTool catalog routing", () => {
 	afterEach(() => vi.restoreAllMocks());
 
+	it("rejects a blocked image route before sending the prompt", async () => {
+		const { ctx, run, requests } = imageClient({ models: [first], settings: imageRole(first) });
+		ctx.assertModelRoute = model => {
+			if (model.provider === first.provider) throw new Error("Blocked image provider");
+		};
+		await expect(run()).rejects.toThrow("Blocked image provider");
+		expect(requests).toHaveLength(0);
+	});
+
 	it("offline skips a foreign image backend and uses a same-provider fallback", async () => {
 		const settings = Settings.isolated({
 			"models.offline": true,

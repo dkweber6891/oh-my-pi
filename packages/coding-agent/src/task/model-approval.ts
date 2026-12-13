@@ -32,7 +32,35 @@ import {
 import { isKindRole } from "../config/model-roles";
 import { cfgDisabledProviders } from "../config/model-settings";
 import type { Settings } from "../config/settings";
-import { cfgTaskDisabledAgents, cfgTaskPerCallModelAllow, perCallModelAllowAny } from "./settings";
+import {
+	cfgTaskBlockedRoutes,
+	cfgTaskDisabledAgents,
+	cfgTaskPerCallModelAllow,
+	perCallModelAllowAny,
+} from "./settings";
+
+/** Project overrides cannot lift operator restrictions. */
+function blockedRoutes(settings: Settings): Set<string> {
+	return new Set([...cfgTaskBlockedRoutes.get(settings.grantAuthority()), ...cfgTaskBlockedRoutes.get(settings)]);
+}
+
+function blockedRoute(blocked: ReadonlySet<string>, model: Model): string | undefined {
+	return [model.provider, model.providerType, model.api].find(id => id && blocked.has(id));
+}
+
+/** Snapshot the policy for the lifetime of a child, including later fallback attempts. */
+export function createSubagentModelGuard(settings: Settings): ((model: Model) => void) | undefined {
+	const blocked = blockedRoutes(settings);
+	if (!blocked.size) return undefined;
+	return model => {
+		const route = blockedRoute(blocked, model);
+		if (route) {
+			throw new PerCallModelError(
+				`Subagent route "${route}" for ${formatModelString(model)} is blocked by task.blockedRoutes. Choose another provider.`,
+			);
+		}
+	};
+}
 
 /** A per-call model request could not be dispatched or restored. */
 export class PerCallModelError extends Error {
@@ -263,6 +291,7 @@ function advertisedGrants(
 	registry: ApprovalRegistry | undefined,
 ): ApprovalCacheKey & AdvertisedGrants {
 	const authority = settings.grantAuthority();
+	const blocked = blockedRoutes(settings);
 	const allowlists = perCallAllowlists(settings);
 	const [operatorAllow, liveAllow] = allowlists;
 	const allowAny = perCallModelAllowAny(settings);
@@ -270,7 +299,7 @@ function advertisedGrants(
 	const ensureModels = () => {
 		if (!registry) return undefined;
 		models ??= {
-			chat: registry.getAvailable("chat"),
+			chat: registry.getAvailable("chat").filter(model => !blockedRoute(blocked, model)),
 			catalog: registry.getAll(),
 			preferences: getModelMatchPreferences(authority),
 		};
@@ -279,6 +308,7 @@ function advertisedGrants(
 	const advertise = (pattern: string): string | undefined => {
 		if (/[*?]/.test(pattern)) return undefined;
 		if (pattern.includes("/")) {
+			if (blocked.has(pattern.slice(0, pattern.indexOf("/")))) return undefined;
 			const base = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).base;
 			return allowlistsAdmitIdentity(allowlists, base) || allowlistsAdmitIdentity(allowlists, pattern)
 				? pattern
@@ -339,7 +369,9 @@ export function getPerCallModelAdvertisement(
 		// Same literal comparison dispatch applies to the allowlist.
 		parentModelWithheld:
 			parentModel !== undefined &&
-			(parentPattern === undefined || !allowlistsAdmitIdentity(grants.allowlists, parentPattern)),
+			(parentPattern === undefined ||
+				blockedRoute(blockedRoutes(settings), parentModel) !== undefined ||
+				!allowlistsAdmitIdentity(grants.allowlists, parentPattern)),
 		...(grants.allowAny ? { allowAny: true } : undefined),
 		...(grants.availableProviders ? { availableProviders: grants.availableProviders } : undefined),
 	};
@@ -402,6 +434,7 @@ export function assertPerCallModelApproved(
 	grants: PerCallModelGrants,
 	registry: ApprovalRegistry,
 ): void {
+	createSubagentModelGuard(grants.settings)?.(model);
 	const target = formatModelStringWithRouting(model);
 	let cache = decisionCache.get(grants);
 	if (!cache || !isCurrent(cache, grants.settings, registry)) {
