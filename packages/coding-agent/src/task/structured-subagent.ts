@@ -24,6 +24,7 @@ import {
 	validateAgentCompactionThresholdOverrides,
 } from "../config/compaction-threshold";
 import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -48,6 +49,7 @@ import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
 import {
 	type ExecutorOptions,
+	normalizeModelPatterns,
 	runSubprocess,
 	type SubagentToolResult,
 	usesYield,
@@ -65,6 +67,11 @@ import {
 	renderIsolationSummary,
 	runIsolatedSubprocess,
 } from "./isolation-runner";
+import {
+	checkSubagentSpawnQuotaPreflight,
+	isSubagentQuotaExhaustedHandbackEnabled,
+	isSubagentUsageAwareFallbackEnabled,
+} from "./quota-preflight";
 import { AgentOutputManager } from "./output-manager";
 import { ovnfsWorkspace } from "./ovnfs";
 import { spawnRootSessionId } from "./root-session";
@@ -610,7 +617,7 @@ export async function resolveEffectiveSubagentPolicy(
 			"Subagent isolated execution requires task.isolation.enabled; it is currently false.",
 		);
 	}
-	return {
+	const policy: EffectiveSubagentPolicy = {
 		discovery,
 		agentName,
 		agent,
@@ -637,6 +644,48 @@ export async function resolveEffectiveSubagentPolicy(
 			(request.enableIrc ?? (request.session.enableIrc !== false && isSessionIrcEnabled(request.session))),
 		effort: userTaggedEffort ? undefined : request.effort,
 	};
+	await assertSpawnQuotaPreflight(request, policy);
+	return policy;
+}
+
+/**
+ * `task.quotaExhaustedPolicy: "parent"`: refuse before any worktree, artifact,
+ * or child session exists when every eligible model of `policy` already sits
+ * inside the quota reserve or is depleted.
+ */
+async function assertSpawnQuotaPreflight(
+	request: StructuredSubagentRequest,
+	policy: EffectiveSubagentPolicy,
+): Promise<void> {
+	const settings = request.session.settings;
+	const modelRegistry = request.session.modelRegistry;
+	if (
+		!modelRegistry ||
+		!isSubagentUsageAwareFallbackEnabled(settings) ||
+		!isSubagentQuotaExhaustedHandbackEnabled(settings)
+	) {
+		return;
+	}
+	// Offline mode mirrors the executor's provider pin so blocked candidates match what would run.
+	const { parentActiveModelPattern } = policy;
+	const allowedProvider = cfgOffline.get(settings)
+		? (request.session.getActiveModel?.()?.provider ??
+			(parentActiveModelPattern
+				? resolveModelOverride([parentActiveModelPattern], modelRegistry, settings).model?.provider
+				: undefined) ??
+			null)
+		: undefined;
+	const quotaCheck = await checkSubagentSpawnQuotaPreflight({
+		settings,
+		modelRegistry,
+		modelPatterns: policy.modelOverride ?? normalizeModelPatterns(policy.effectiveAgent.model),
+		modelRole: policy.modelRole,
+		perCallModel: policy.perCallModelGrants !== undefined,
+		allowedProvider,
+		oauthAccountPools: policy.oauthAccountPools,
+		signal: request.signal,
+	});
+	if (!quotaCheck.ok) throw new StructuredSubagentError("preflight", quotaCheck.message);
 }
 
 /**
@@ -1015,7 +1064,17 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
-	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
+	const resolvedPolicy = await resolveEffectiveSubagentPolicy(request);
+	const policy = await applySpawnHook(request, resolvedPolicy);
+	// An extension reroute can land on an exhausted model; re-check before leasing anything.
+	if (
+		policy.modelOverride !== resolvedPolicy.modelOverride ||
+		policy.modelRole !== resolvedPolicy.modelRole ||
+		policy.perCallModelGrants !== resolvedPolicy.perCallModelGrants ||
+		policy.oauthAccountPools !== resolvedPolicy.oauthAccountPools
+	) {
+		await assertSpawnQuotaPreflight(request, policy);
+	}
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";

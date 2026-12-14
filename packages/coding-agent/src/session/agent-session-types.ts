@@ -256,6 +256,17 @@ export interface AgentSessionConfig {
 	 * startup fallback, are not affected.
 	 */
 	disableModelFallback?: boolean;
+	/**
+	 * Subagent `task.quotaExhaustedPolicy: "parent"`: when the active model is at its usage reserve or
+	 * depleted and no healthy, dispatch-allowed fallback remains, block the turn with a hand-back
+	 * directive instead of spending into the reserve.
+	 */
+	blockWhenAllUsageFallbacksExhausted?: boolean;
+	/**
+	 * The session runs a subagent: usage-aware fallback and its reserve margin follow
+	 * `task.usageReservePct` (when set) instead of only `retry.*`.
+	 */
+	isSubagentSession?: boolean;
 	/** Retry chain ownership when startup selected one of its fallback entries. */
 	initialRetryFallback?: InitialRetryFallbackState;
 	/** Skip retry.fallbackChains validation at construction; the host calls `validateRetryFallbackChains()` later. */

@@ -458,6 +458,80 @@ export const cfgTaskBlockedRoutes = register({
 	},
 });
 
+function validateTaskUsageReservePct(value: unknown): void {
+	if (value === undefined || value === -1) return;
+	if (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 99) return;
+	throw new Error(
+		`Invalid task.usageReservePct: expected -1 (inherit retry.usageReservePct) or a number from 0 to 99, got ${Bun.inspect(value)}.`,
+	);
+}
+
+/**
+ * Remaining-quota reserve margin (%) for subagents before proactive fallback.
+ * `-1` (default) inherits `retry.usageReservePct`. `0..99` overrides it for
+ * subagents and implicitly enables subagent usage-aware fallback.
+ */
+export const cfgTaskUsageReservePct = register({
+	id: "task.usageReservePct",
+	type: "number",
+	default: -1,
+	validate: validateTaskUsageReservePct,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Subagent Reserve Margin",
+		description:
+			"Remaining coding-plan quota (%) below which a subagent falls back to the next configured model. Setting a margin enables usage-aware fallback for subagents even when retry.usageAwareFallback is off.",
+		options: [
+			{ value: "-1", label: "Inherit", description: "Use retry.usageReservePct (default)" },
+			{ value: "5", label: "5%" },
+			{ value: "10", label: "10%" },
+			{ value: "15", label: "15%" },
+			{ value: "20", label: "20%" },
+			{ value: "25", label: "25%" },
+			{ value: "30", label: "30%" },
+		],
+	},
+});
+
+export const TASK_QUOTA_EXHAUSTED_POLICIES = ["continue", "parent"] as const;
+/** What a subagent does once every eligible model is at its quota reserve or depleted (`task.quotaExhaustedPolicy`). */
+export type TaskQuotaExhaustedPolicy = (typeof TASK_QUOTA_EXHAUSTED_POLICIES)[number];
+
+/**
+ * What a subagent does when all eligible models (primary + fallback chain) have
+ * reached the quota reserve or are depleted:
+ * - `"continue"` (default): fall through to the primary / existing retry policy.
+ * - `"parent"`: stop without spending reserve quota and hand the task back to
+ *   the parent/default agent to continue directly in the main session.
+ */
+export const cfgTaskQuotaExhaustedPolicy = register({
+	id: "task.quotaExhaustedPolicy",
+	type: "enum",
+	values: TASK_QUOTA_EXHAUSTED_POLICIES,
+	default: "continue",
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Subagent Quota Exhausted",
+		description:
+			"What a subagent does once its model and every eligible fallback are at the reserve margin or depleted",
+		options: [
+			{
+				value: "continue",
+				label: "Continue",
+				description: "Keep the primary model and the normal retry/reserve policy (default)",
+			},
+			{
+				value: "parent",
+				label: "Hand Back to Parent",
+				description:
+					"Stop without spending the reserve; the parent agent continues the work directly in the main session",
+			},
+		],
+	},
+});
+
 export const cfgTaskPerCallModelAllow = register({
 	id: "task.perCallModelAllow",
 	type: "array",

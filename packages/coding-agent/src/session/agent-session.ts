@@ -714,6 +714,7 @@ import {
 	cfgProvidersCacheRetention,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
+	cfgRetryUsageReservePct,
 	cfgSampling,
 	cfgSkillful,
 	cfgTierAdvisor,
@@ -755,6 +756,7 @@ import {
 } from "../modes/settings";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
 import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
+import { isSubagentUsageAwareFallbackEnabled, resolveSubagentUsageReservePct } from "../task/quota-preflight";
 import {
 	cfgBranchSummaryReserveTokens,
 	cfgCompactionModelThresholds,
@@ -1634,6 +1636,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Creation-time permission for switchSession to keep the current model when a target's saved model is unrestorable. */
 	readonly #allowSessionModelFallback: boolean;
 	readonly #disableModelFallback: boolean;
+	/** Creation-time: the session runs a subagent, so `task.usageReservePct` shapes usage-aware fallback. */
+	readonly #isSubagentSession: boolean;
 	/** Creation-time: false when the extension UI context cannot reach a human (ACP without form elicitation). */
 	readonly #interactivePrompts: boolean;
 	/** Newest usage reports, cached by fetchUsageReports. */
@@ -2711,6 +2715,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#modelRegistry = config.modelRegistry;
 		this.#allowSessionModelFallback = config.allowSessionModelFallback === true;
 		this.#disableModelFallback = config.disableModelFallback === true;
+		this.#isSubagentSession = config.isSubagentSession === true;
 		this.#interactivePrompts = config.interactivePrompts !== false;
 		this.#extensionRoots =
 			config.extensionRoots ??
@@ -2978,6 +2983,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			setThinkingLevel: level => this.#models.setThinkingLevel(level),
 			thinkingLevelCeiling: model => this.#models.thinkingLevelCeilingFor(model),
 			modelFallbackDisabled: () => this.#disableModelFallback,
+			isModelDispatchAllowed: model => {
+				if (!config.assertDispatchModel) return true;
+				try {
+					config.assertDispatchModel(model);
+					return true;
+				} catch {
+					return false;
+				}
+			},
+			blockWhenAllUsageFallbacksExhausted: () => config.blockWhenAllUsageFallbacksExhausted === true,
+			usageAwareFallbackEnabled: () => this.#isUsageAwareFallbackEnabled(),
+			usageReservePct: () => this.#usageReservePct(),
 			isDisposed: () => this.#isDisposed,
 			isStreaming: () => this.isStreaming,
 			isCompacting: () => this.isCompacting,
@@ -3023,7 +3040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.#detachUsageBeforeQueueDequeue = this.agent.addBeforeQueuedMessageDequeueHook(async signal => {
 			if (
-				!cfgRetryUsageAwareFallback.get(this.settings) ||
+				!this.#isUsageAwareFallbackEnabled() ||
 				(this.#usagePreflightReadyForNextModelCall && this.#usagePreflightReadyModel === this.model)
 			) {
 				return;
@@ -3035,7 +3052,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		this.agent.prepareQueuedMessages = this.#prepareQueuedUserMessages;
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async signal => {
-			if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
+			if (!this.#isUsageAwareFallbackEnabled()) return;
 			if (this.#usagePreflightReadyForNextModelCall) {
 				const checkedModel = this.#usagePreflightReadyModel;
 				this.#usagePreflightReadyForNextModelCall = false;
@@ -6782,7 +6799,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return { status: "skipped", reason: reverted ? "post-restore-unavailable" : "session-unavailable" };
 				}
 			}
-			if (cfgRetryUsageAwareFallback.get(this.settings)) {
+			if (this.#isUsageAwareFallbackEnabled()) {
 				if (!(await this.#runQueuedUsageAwarePreflight(signal))) {
 					return { status: "skipped", reason: "session-unavailable" };
 				}
@@ -8959,6 +8976,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!this.agent.hasQueuedMessages()) {
 			this.#queuedMessageDrainBlocked = false;
 		}
+	}
+
+	/** Usage-aware fallback: `retry.usageAwareFallback`, or for subagents also an explicit `task.usageReservePct`. */
+	#isUsageAwareFallbackEnabled(): boolean {
+		return this.#isSubagentSession
+			? isSubagentUsageAwareFallbackEnabled(this.settings)
+			: cfgRetryUsageAwareFallback.get(this.settings);
+	}
+
+	/** Reserve margin (%): `retry.usageReservePct`, or for subagents `task.usageReservePct` when set. */
+	#usageReservePct(): number {
+		return this.#isSubagentSession
+			? resolveSubagentUsageReservePct(this.settings)
+			: cfgRetryUsageReservePct.get(this.settings);
 	}
 
 	async #runQueuedUsageAwarePreflight(signal?: AbortSignal): Promise<boolean> {

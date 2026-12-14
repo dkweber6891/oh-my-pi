@@ -12,6 +12,7 @@ import path from "node:path";
 import type { AgentEvent, AgentIdentity, AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import { AgentBusyError, extractIntent, recordHandoff, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessageEvent, Model, ServiceTierByFamily, ToolCall, Usage } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { SERVICE_TIER_FAMILIES } from "@oh-my-pi/pi-ai/types";
 import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
@@ -195,9 +196,16 @@ import {
 	cfgTaskAgentAccountPools,
 	cfgTaskEnableLsp,
 	cfgTaskPendingJobs,
+	cfgTaskUsageReservePct,
 	type TaskPendingJobs,
 	taskEffortCeiling,
 } from "./settings";
+import {
+	appendSubagentQuotaHandbackHint,
+	isSubagentQuotaExhaustedHandbackEnabled,
+	USAGE_PREFLIGHT_BLOCKED_PREFIX,
+	UsagePreflightBlockedError,
+} from "./quota-preflight";
 import {
 	cfgTierSubagent,
 	cfgTiers,
@@ -332,7 +340,7 @@ const monitoredEventTypes = new Set<MonitoredEvent["type"]>([
 const isMonitoredEvent = (event: AgentSessionEvent): event is MonitoredEvent =>
 	monitoredEventTypes.has(event.type as MonitoredEvent["type"]);
 
-function normalizeModelPatterns(value: string | string[] | undefined): string[] {
+export function normalizeModelPatterns(value: string | string[] | undefined): string[] {
 	if (!value) return [];
 	if (Array.isArray(value)) {
 		return value.map(entry => entry.trim()).filter(Boolean);
@@ -1487,6 +1495,16 @@ export function createSubagentSettings(
 	overrides?: Readonly<Record<string, unknown>>,
 	inheritedServiceTier?: ServiceTierByFamily | null,
 ): Settings {
+	// `task.usageReservePct` >= 0 gives subagents their own quota reserve and turns
+	// on usage-aware fallback for them; `-1` inherits the parent's `retry.*` policy.
+	const taskUsageReservePct = cfgTaskUsageReservePct.get(baseSettings);
+	const taskUsageReserve =
+		Number.isFinite(taskUsageReservePct) && taskUsageReservePct >= 0
+			? {
+					"retry.usageAwareFallback": true,
+					"retry.usageReservePct": Math.min(99, Math.max(0, taskUsageReservePct)),
+				}
+			: undefined;
 	// Resolve the subagent's per-family tiers from `tier.subagent` ("inherit" =
 	// match the parent's live tiers when a live session supplied them, else the
 	// subagent's own configured tier.* settings). The result is stamped onto the
@@ -1544,6 +1562,7 @@ export function createSubagentSettings(
 			// worker runs sailing past the configured threshold until the provider
 			// rejected the context (#13211). A per-spawn override still wins.
 			"compaction.midTurnEnabled": true,
+			...taskUsageReserve,
 			...overrides,
 		},
 		{ derived: true },
@@ -3079,7 +3098,9 @@ class PromptDispatchError extends Error {}
 
 /** Failures no retry, reminder or notice turn can recover: they end the run. */
 function endsRun(err: unknown): boolean {
-	return err instanceof PromptDispatchError || err instanceof CostCapError;
+	return (
+		err instanceof PromptDispatchError || err instanceof CostCapError || err instanceof UsagePreflightBlockedError
+	);
 }
 
 /**
@@ -3446,6 +3467,16 @@ async function driveSessionToResult(
 			} else if (lastAssistant.stopReason === "error") {
 				exitCode = 1;
 				error ??= attributeSubagentError(lastAssistant.errorMessage, lastAssistant);
+				// A quota stop (reserve preflight or a hard usage limit after the fallback
+				// chain ran out) tells the parent to finish the work itself.
+				if (
+					error !== undefined &&
+					isSubagentQuotaExhaustedHandbackEnabled(session.settings) &&
+					(AIError.is(AIError.classifyMessage(lastAssistant), AIError.Flag.UsageLimit) ||
+						lastAssistant.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true)
+				) {
+					error = appendSubagentQuotaHandbackHint(error);
+				}
 			}
 		}
 
@@ -3486,9 +3517,9 @@ async function driveSessionToResult(
 		} else {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
-				// A cost-cap refusal is a reason for the parent, not a crash to diagnose.
+				// Cost-cap and quota-reserve refusals are reasons for the parent, not crashes to diagnose.
 				error =
-					err instanceof CostCapError
+					err instanceof CostCapError || err instanceof UsagePreflightBlockedError
 						? err.message
 						: err instanceof Error
 							? err.stack || err.message
@@ -6418,7 +6449,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		} catch (err) {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
-				error = err instanceof Error ? err.stack || err.message : String(err);
+				// A quota-reserve refusal is a reason for the parent, not a crash to diagnose.
+				error =
+					err instanceof UsagePreflightBlockedError
+						? err.message
+						: err instanceof Error
+							? err.stack || err.message
+							: String(err);
 			}
 		} finally {
 			const cleanupDeadlineAt = Date.now() + cleanupGraceMs;

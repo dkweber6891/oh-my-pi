@@ -4,6 +4,7 @@ import {
 	type AuthCredentialStore,
 	AuthStorage,
 	type AuthStorageOptions,
+	resolveCredentialIdentityKey,
 	SqliteAuthCredentialStore,
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
@@ -417,6 +418,111 @@ describe("AuthStorage model usage health", () => {
 		controller.abort();
 		await expect(health).rejects.toThrow("usage fetch aborted");
 		pending.resolve(report("key-1", [limit("short", 0.2)]));
+	});
+
+	describe("account-pool scoping", () => {
+		function identityKey(row: StoredAuthCredential): string {
+			const key = resolveCredentialIdentityKey(row.provider, row.credential);
+			if (key === null) throw new Error("expected an OAuth identity key");
+			return key;
+		}
+
+		it.each([
+			["reserve", 0.95],
+			["depleted", 1],
+		] as const)("reports %s for allowed account A even when unlisted account B is healthy", async (state, used) => {
+			const rows = [oauthRow(1), oauthRow(2)];
+			const storage = await createStorage(rows, {
+				"account-1": report("account-1", [limit("short", used)]),
+				"account-2": report("account-2", [limit("short", 0.1)]),
+			});
+
+			const unscoped = await storage.health.model("anthropic", model);
+			expect(unscoped.state).toBe("healthy");
+
+			const health = await storage.health.model("anthropic", {
+				...model,
+				allowedIdentityKeys: [identityKey(rows[0])],
+			});
+			expect(health.state).toBe(state);
+			expect(health.accounts.map(account => account.credentialId)).toEqual([1]);
+		});
+
+		it.each([
+			["reserve", 0.95],
+			["depleted", 1],
+		] as const)("reports %s for a session restricted to account A", async (state, used) => {
+			const rows = [oauthRow(1), oauthRow(2)];
+			const storage = await createStorage(rows, {
+				"account-1": report("account-1", [limit("short", used)]),
+				"account-2": report("account-2", [limit("short", 0.1)]),
+			});
+			storage.sessions.restrict("anthropic", "restricted-session", [identityKey(rows[0])]);
+
+			const health = await storage.health.model("anthropic", { ...model, sessionId: "restricted-session" });
+			expect(health.state).toBe(state);
+			expect(health.accounts.map(account => account.credentialId)).toEqual([1]);
+
+			const otherSession = await storage.health.model("anthropic", { ...model, sessionId: "other-session" });
+			expect(otherSession.state).toBe("healthy");
+		});
+
+		it("scopes to restricted OAuth accounts even when a static API key would otherwise win", async () => {
+			const rows = [oauthRow(1), oauthRow(2)];
+			const storage = await createStorage(rows, {
+				"account-1": report("account-1", [limit("short", 1)]),
+				"account-2": report("account-2", [limit("short", 0.1)]),
+			});
+			storage.keys.setRuntime("anthropic", "override-key");
+
+			expect(await storage.health.model("anthropic", model)).toEqual({ state: "unknown", accounts: [] });
+			const health = await storage.health.model("anthropic", {
+				...model,
+				allowedIdentityKeys: [identityKey(rows[0])],
+			});
+			expect(health.state).toBe("depleted");
+			expect(health.accounts.map(account => account.credentialId)).toEqual([1]);
+		});
+
+		it("reports depleted with no accounts when no stored account is permitted", async () => {
+			const rows = [oauthRow(1), oauthRow(2)];
+			const reports = {
+				"account-1": report("account-1", [limit("short", 0.1)]),
+				"account-2": report("account-2", [limit("short", 0.1)]),
+			};
+			const storage = await createStorage(rows, reports);
+
+			expect(await storage.health.model("anthropic", { ...model, allowedIdentityKeys: [] })).toEqual({
+				state: "depleted",
+				accounts: [],
+			});
+			expect(
+				await storage.health.model("anthropic", { ...model, allowedIdentityKeys: ["account:missing"] }),
+			).toEqual({ state: "depleted", accounts: [] });
+
+			storage.sessions.restrict("anthropic", "empty-session", []);
+			expect(await storage.health.model("anthropic", { ...model, sessionId: "empty-session" })).toEqual({
+				state: "depleted",
+				accounts: [],
+			});
+		});
+
+		it("intersects explicit identity keys with a session restriction", async () => {
+			const rows = [oauthRow(1), oauthRow(2)];
+			const storage = await createStorage(rows, {
+				"account-1": report("account-1", [limit("short", 0.1)]),
+				"account-2": report("account-2", [limit("short", 0.1)]),
+			});
+			storage.sessions.restrict("anthropic", "restricted-session", [identityKey(rows[0])]);
+
+			expect(
+				await storage.health.model("anthropic", {
+					...model,
+					sessionId: "restricted-session",
+					allowedIdentityKeys: [identityKey(rows[1])],
+				}),
+			).toEqual({ state: "depleted", accounts: [] });
+		});
 	});
 });
 

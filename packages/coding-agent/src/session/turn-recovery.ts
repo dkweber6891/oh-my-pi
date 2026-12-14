@@ -41,6 +41,11 @@ import { formatModelStringWithRouting, resolveModelOverride } from "../config/mo
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
+import {
+	SUBAGENT_QUOTA_HANDBACK_DIRECTIVE,
+	USAGE_PREFLIGHT_BLOCKED_PREFIX,
+	UsagePreflightBlockedError,
+} from "../task/quota-preflight";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
@@ -141,7 +146,6 @@ const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
 const NON_WHITESPACE_RE = /\S/;
-const USAGE_PREFLIGHT_BLOCKED_PREFIX = "Usage preflight blocked:";
 const STREAM_STALL_ERROR_RE = /stream stall/i;
 const HTTP2_STREAM_RESET_ERROR_RE =
 	/stream closed with error code\s+nghttp2_(?:internal_error|refused_stream)|nghttp2_(?:internal_error|refused_stream)|HTTP2(?:StreamReset|RefusedStream)/i;
@@ -340,6 +344,17 @@ export interface TurnRecoveryHost {
 	thinkingLevelCeiling(model: Model): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
 	modelFallbackDisabled?(): boolean;
+	/** Whether the session's dispatch restrictions (e.g. `task.blockedRoutes`) admit `model`; fallback walks skip rejected candidates. */
+	isModelDispatchAllowed?: (model: Model) => boolean;
+	/**
+	 * Subagent quota hand-back (`task.quotaExhaustedPolicy: "parent"`): a model at its usage reserve
+	 * or depleted with no healthy fallback blocks the turn instead of spending into the reserve.
+	 */
+	blockWhenAllUsageFallbacksExhausted?: () => boolean;
+	/** Whether usage-aware fallback runs; defaults to `retry.usageAwareFallback` (subagents also honor `task.usageReservePct`). */
+	usageAwareFallbackEnabled?: () => boolean;
+	/** Usage reserve margin (%); defaults to `retry.usageReservePct` (subagents prefer `task.usageReservePct`). */
+	usageReservePct?: () => number;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	isCompacting(): boolean;
@@ -593,6 +608,14 @@ export class TurnRecovery {
 			this.#markFallbackRouted();
 		}
 		if (!options.deferFallbackChainValidation) this.validateRetryFallbackChains();
+	}
+
+	#usageAwareFallbackEnabled(): boolean {
+		return this.#host.usageAwareFallbackEnabled?.() ?? cfgRetryUsageAwareFallback.get(this.#host.settings);
+	}
+
+	#usageReservePct(): number {
+		return this.#host.usageReservePct?.() ?? cfgRetryUsageReservePct.get(this.#host.settings);
 	}
 
 	/** Current automatic retry attempt. */
@@ -2498,7 +2521,7 @@ export class TurnRecovery {
 	}
 
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
-		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
+		if (!this.#usageAwareFallbackEnabled()) return false;
 		const currentModel = this.#host.model();
 		if (!currentModel) return false;
 		const sessionId = this.#host.sessionManager.getSessionId();
@@ -2509,7 +2532,7 @@ export class TurnRecovery {
 				modelId: currentModel.id,
 				sessionId: this.#host.sessionId(),
 				baseUrl: currentModel.baseUrl,
-				reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
+				reserveFraction: this.#usageReservePct() / 100,
 				signal,
 			});
 		} catch (error) {
@@ -2542,11 +2565,18 @@ export class TurnRecovery {
 		const reservePolicy = cfgRetryUsageReservePolicy.get(this.#host.settings);
 		if (reservePolicy === "fail-closed") {
 			const condition = health.state === "reserve" ? "reserve reached" : "usage depleted";
-			throw new Error(
-				`${USAGE_PREFLIGHT_BLOCKED_PREFIX} ${condition} for ${currentSelector}; reserve policy is fail-closed.`,
+			const message = `${condition} for ${currentSelector}; reserve policy is fail-closed.`;
+			// Subagent quota hand-back survives fail-closed: the parent still finishes the work.
+			throw new UsagePreflightBlockedError(
+				this.#host.blockWhenAllUsageFallbacksExhausted?.() === true
+					? `${message} ${SUBAGENT_QUOTA_HANDBACK_DIRECTIVE}`
+					: message,
 			);
 		}
+		// Subagent quota hand-back: switch only onto a healthy fallback, never spend into the reserve.
+		const handback = this.#host.blockWhenAllUsageFallbacksExhausted?.() === true;
 		if (
+			!handback &&
 			reservePolicy === "confirm" &&
 			health.state === "reserve" &&
 			this.#usageReserveApproval?.sessionId === sessionId &&
@@ -2554,12 +2584,21 @@ export class TurnRecovery {
 		) {
 			return false;
 		}
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		const modelFallbackEnabled =
+			cfgRetryModelFallback.get(this.#host.settings) && this.#host.modelFallbackDisabled?.() !== true;
+		if (!modelFallbackEnabled && !handback) return false;
 
-		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal);
-		if (!fallback) return false;
+		const fallback = modelFallbackEnabled
+			? await this.#findKeyedRetryFallback(currentSelector, currentModel, signal)
+			: undefined;
+		if (!fallback) {
+			if (!handback || signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel)) return false;
+			throw new UsagePreflightBlockedError(
+				`all eligible subagent models reached the quota threshold or are depleted (${currentSelector}: ${describeUsageFallback(health, this.#usageReservePct())}). ${SUBAGENT_QUOTA_HANDBACK_DIRECTIVE}`,
+			);
+		}
 
-		let shouldFallback = health.state === "depleted" || reservePolicy === "auto" || !confirmer;
+		let shouldFallback = handback || health.state === "depleted" || reservePolicy === "auto" || !confirmer;
 		if (!shouldFallback && health.state === "reserve" && confirmer) {
 			const remainingFraction =
 				selectedAccount?.remainingFraction ??
@@ -2595,7 +2634,7 @@ export class TurnRecovery {
 			signal,
 			cause: {
 				trigger: "usage-preflight",
-				reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings)),
+				reason: describeUsageFallback(health, this.#usageReservePct()),
 			},
 		});
 	}
@@ -2632,6 +2671,7 @@ export class TurnRecovery {
 				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
+				if (this.#host.isModelDispatchAllowed?.(candidateModel) === false) continue;
 				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
 				const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
@@ -2645,7 +2685,7 @@ export class TurnRecovery {
 							modelId: candidateModel.id,
 							sessionId: this.#host.sessionId(),
 							baseUrl: candidateModel.baseUrl,
-							reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
+							reserveFraction: this.#usageReservePct() / 100,
 							signal,
 						},
 					);
@@ -2856,6 +2896,12 @@ export class TurnRecovery {
 			!!sourceModel &&
 			sourceModel.provider === latestAssistant.provider &&
 			sourceModel.id === latestAssistant.model;
+		// Subagent quota hand-back: a hard usage limit walks only onto candidates with quota above
+		// the reserve, so an exhausted chain ends the turn instead of spending another model's reserve.
+		const skipUsageExhaustedCandidates =
+			this.#host.blockWhenAllUsageFallbacksExhausted?.() === true &&
+			this.#usageAwareFallbackEnabled() &&
+			AIError.is(this.#classifyRetryMessage(failedMessage), AIError.Flag.UsageLimit);
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
 			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
 				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -2866,6 +2912,7 @@ export class TurnRecovery {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate) continue;
+				if (this.#host.isModelDispatchAllowed?.(candidate) === false) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
@@ -2936,6 +2983,19 @@ export class TurnRecovery {
 				if (!this.#host.contextFitsModel(candidate, options?.preserveFailedTurn ? undefined : failedMessage)) {
 					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
 					continue;
+				}
+				if (skipUsageExhaustedCandidates) {
+					try {
+						const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(candidate.provider, {
+							modelId: candidate.id,
+							sessionId: this.#host.sessionId(),
+							baseUrl: candidate.baseUrl,
+							reserveFraction: this.#usageReservePct() / 100,
+						});
+						if (candidateHealth.state === "reserve" || candidateHealth.state === "depleted") continue;
+					} catch {
+						// Unknown usage fails open for an otherwise valid fallback.
+					}
 				}
 				// A session restricted to an OAuth account pool throws for a provider
 				// none of its pooled accounts can serve; that candidate is unavailable,

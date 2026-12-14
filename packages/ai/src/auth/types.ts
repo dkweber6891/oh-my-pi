@@ -490,6 +490,8 @@ export interface ModelUsageHealthOptions {
 	modelId?: string;
 	sessionId?: string;
 	baseUrl?: string;
+	/** Restrict health aggregation to these OAuth identity keys (matching `task.agentAccountPools`). */
+	allowedIdentityKeys?: readonly string[];
 	reserveFraction: number;
 	signal?: AbortSignal;
 }

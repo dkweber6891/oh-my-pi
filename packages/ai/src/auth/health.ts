@@ -19,6 +19,7 @@ import type { AccountPolicies } from "./policy";
 import type { CredentialPool, StoredCredential } from "./pool";
 import { mergeRefreshedCredential, type OAuthRefresher } from "./refresh";
 import type { AuthCredentialStore } from "./store";
+import { resolveCredentialIdentityKey } from "./sqlite-credential-store";
 import type {
 	CheckCredentialsOptions,
 	CompletionProbeCredential,
@@ -92,7 +93,9 @@ export class CredentialHealth implements HealthApi {
 	 * Pool aggregation is deliberately conservative: one healthy sibling makes
 	 * the model healthy, while any unknown sibling prevents a depleted/reserve
 	 * conclusion. Static runtime/config/env credentials return unknown because
-	 * they bypass the managed account pool.
+	 * they bypass the managed account pool. An account-restricted request
+	 * (`allowedIdentityKeys` or a session restriction) aggregates only the
+	 * permitted OAuth accounts and is depleted when none are stored.
 	 */
 	async model(provider: Provider, options: ModelUsageHealthOptions): Promise<ModelUsageHealth> {
 		options.signal?.throwIfAborted();
@@ -100,7 +103,16 @@ export class CredentialHealth implements HealthApi {
 		const strategy = this.#deps.strategies(provider);
 		const usageProvider = this.#deps.usage.providerFor(provider);
 		const canFetchOAuthUsage = usageProvider !== undefined || this.#deps.store.getUsageReport !== undefined;
-		if (
+		// A restricted request (explicit identity allow-list or a session
+		// restriction) is served only by matching OAuth accounts — never by an
+		// env/static API key — so health scopes to that OAuth subset.
+		const explicitAllowed =
+			options.allowedIdentityKeys !== undefined ? new Set(options.allowedIdentityKeys) : undefined;
+		const sessionRestricted = this.#deps.affinity.isRestricted(provider, options.sessionId);
+		const isAccountRestricted = explicitAllowed !== undefined || sessionRestricted;
+		if (isAccountRestricted) {
+			if (!canFetchOAuthUsage && strategy === undefined) return { state: "unknown", accounts: [] };
+		} else if (
 			!origin ||
 			(origin.kind !== "oauth" && origin.kind !== "api_key") ||
 			(strategy === undefined && (origin.kind !== "oauth" || !canFetchOAuthUsage))
@@ -113,15 +125,31 @@ export class CredentialHealth implements HealthApi {
 			index,
 		}));
 		const oauthPool = stored.filter(({ entry }) => entry.credential.type === "oauth");
-		const apiKeyPool = stored.filter(({ entry }) => entry.credential.type === "api_key");
-		const loginApiKeyPool = apiKeyPool.filter(
-			({ entry }) => entry.credential.type === "api_key" && entry.credential.source === "login",
-		);
-		const pool = origin.kind === "oauth" ? oauthPool : loginApiKeyPool;
-		if (pool.length === 0) return { state: "unknown", accounts: [] };
+		let pool: typeof stored;
+		let poolKind: "oauth" | "api_key";
+		if (isAccountRestricted) {
+			poolKind = "oauth";
+			pool = oauthPool.filter(({ entry }) => {
+				if (explicitAllowed !== undefined) {
+					const identityKey = resolveCredentialIdentityKey(provider, entry.credential);
+					if (identityKey === null || !explicitAllowed.has(identityKey)) return false;
+				}
+				return !sessionRestricted || this.#deps.affinity.allows(provider, options.sessionId, entry.credential);
+			});
+			if (pool.length === 0) return { state: "depleted", accounts: [] };
+		} else {
+			// Guarded above: an unrestricted request reaching here has an oauth/api_key origin.
+			poolKind = origin?.kind === "oauth" ? "oauth" : "api_key";
+			const apiKeyPool = stored.filter(({ entry }) => entry.credential.type === "api_key");
+			const loginApiKeyPool = apiKeyPool.filter(
+				({ entry }) => entry.credential.type === "api_key" && entry.credential.source === "login",
+			);
+			pool = poolKind === "oauth" ? oauthPool : loginApiKeyPool;
+			if (pool.length === 0) return { state: "unknown", accounts: [] };
+		}
 		const sessionCredential = this.#deps.affinity.get(provider, options.sessionId);
 		const selectedCredentialId =
-			sessionCredential?.type === origin.kind
+			sessionCredential?.type === poolKind
 				? this.#deps.pool.entries(provider)[sessionCredential.index]?.id
 				: undefined;
 

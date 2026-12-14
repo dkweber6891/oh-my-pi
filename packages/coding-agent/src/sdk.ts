@@ -82,6 +82,7 @@ import {
 	getModelMatchPreferences,
 	getStartupModelRoleSelector,
 	modelSelectorProviderHint,
+	type ParsedModelResult,
 	parseModelPattern,
 	pickDefaultAvailableModel,
 	providerModelHint,
@@ -276,6 +277,7 @@ import {
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
+	getRetryFallbackChains,
 	installRetryFallbackRole,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
@@ -526,6 +528,13 @@ import {
 	cfgWorkspaceAdditionalDirectories,
 } from "./session/context-settings";
 import { createSubagentModelGuard } from "./task/model-approval";
+import {
+	isSubagentQuotaExhaustedHandbackEnabled,
+	isSubagentUsageAwareFallbackEnabled,
+	resolveSubagentUsageReservePct,
+	SUBAGENT_QUOTA_HANDBACK_DIRECTIVE,
+	UsagePreflightBlockedError,
+} from "./task/quota-preflight";
 import {
 	cfgTaskBatch,
 	cfgTaskCrossInstance,
@@ -3840,22 +3849,158 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: allEnabledModels;
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
-			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
-				const { pattern, retryFallback } = expandedModelPatterns[patternIndex];
+			// Subagents honor `task.usageReservePct` / `task.quotaExhaustedPolicy`; with no task
+			// override these equal the `retry.*` values main sessions use.
+			const usageAwareFallbackEnabled = isSubagentSession
+				? isSubagentUsageAwareFallbackEnabled(settings)
+				: cfgRetryUsageAwareFallback.get(settings);
+			const usageReservePct = isSubagentSession
+				? resolveSubagentUsageReservePct(settings)
+				: cfgRetryUsageReservePct.get(settings);
+			const subagentQuotaHandback = isSubagentSession && isSubagentQuotaExhaustedHandbackEnabled(settings);
+			const usageQuotaExhausted: string[] = [];
+			const childModelAllowed = (candidate: Model): boolean => {
+				if (!guardChildModel) return true;
+				try {
+					guardChildModel(candidate);
+					return true;
+				} catch {
+					return false;
+				}
+			};
+			// Unify usage-aware startup fallback precedence with runtime `TurnRecovery`
+			// and spawn preflight (`quota-preflight.ts`): once the first available
+			// primary is resolved, model-keyed and provider-wildcard chains outrank
+			// the role chain (remaining explicit patterns for multi-pattern inputs, or
+			// the seeded default chain for singletons), which outranks `default`.
+			const syntheticStartupRoleKey = "subagent:startup-preflight";
+			let walkModelPatterns = expandedModelPatterns;
+			let preservedFallbackRole:
+				| { primarySelector: string; fallbackSelectors: string[]; allowEmpty: boolean }
+				| undefined;
+			if (cfgRetryModelFallback.get(settings) && usageAwareFallbackEnabled) {
+				let totalExplicitPatterns = 0;
+				let hasRoleChainExpansion = false;
+				let primaryIndex = -1;
+				let primaryResolved: ParsedModelResult | undefined;
+				for (let index = 0; index < expandedModelPatterns.length; index += 1) {
+					const entry = expandedModelPatterns[index];
+					if (entry.retryFallback !== undefined) {
+						hasRoleChainExpansion = true;
+						continue;
+					}
+					totalExplicitPatterns += 1;
+					if (primaryIndex < 0) {
+						const parsed = parseModelPattern(entry.pattern, resolutionModels, matchPreferences);
+						if (parsed.model) {
+							primaryIndex = index;
+							primaryResolved = parsed;
+						}
+					}
+				}
+				const alreadyResolvedSingletonRole = totalExplicitPatterns === 1 && hasRoleChainExpansion;
+				if (primaryIndex >= 0 && primaryResolved?.model && !alreadyResolvedSingletonRole) {
+					const primaryModel = primaryResolved.model;
+					const primarySelector = formatModelSelectorValue(
+						formatModelStringWithRouting(primaryModel),
+						primaryResolved.thinkingLevel,
+					);
+					const seenTail = new Set<string>([primarySelector]);
+					const tailSelectors: string[] = [];
+					for (const tailEntry of expandedModelPatterns.slice(primaryIndex + 1)) {
+						if (tailEntry.retryFallback !== undefined) continue;
+						const parsedTail = parseModelPattern(tailEntry.pattern, resolutionModels, matchPreferences);
+						if (!parsedTail.model) continue;
+						const tailSelector = formatModelSelectorValue(
+							formatModelStringWithRouting(parsedTail.model),
+							parsedTail.thinkingLevel,
+						);
+						if (seenTail.has(tailSelector)) continue;
+						seenTail.add(tailSelector);
+						tailSelectors.push(tailSelector);
+					}
+					const defaultChainSelectors: string[] = [];
+					if (tailSelectors.length === 0 && totalExplicitPatterns === 1) {
+						for (const selector of options.modelPatternDefaultFallbackChain ?? []) {
+							if (typeof selector !== "string" || seenTail.has(selector)) continue;
+							seenTail.add(selector);
+							defaultChainSelectors.push(selector);
+						}
+					}
+					preservedFallbackRole = {
+						primarySelector,
+						fallbackSelectors: tailSelectors.length > 0 ? tailSelectors : defaultChainSelectors,
+						allowEmpty:
+							tailSelectors.length === 0 &&
+							totalExplicitPatterns === 1 &&
+							options.modelPatternDefaultFallbackChain?.length === 0,
+					};
+					let roleKey: string | undefined;
+					let roleChain: string[] | undefined;
+					if (tailSelectors.length > 0) {
+						roleKey = options.modelPatternFallbackRole ?? syntheticStartupRoleKey;
+						roleChain = tailSelectors;
+					} else if (
+						totalExplicitPatterns === 1 &&
+						options.modelPatternFallbackRole !== undefined &&
+						options.modelPatternDefaultFallbackChain !== undefined
+					) {
+						roleKey = options.modelPatternFallbackRole;
+						roleChain = options.modelPatternDefaultFallbackChain;
+					}
+					const chains = getRetryFallbackChains(settings);
+					const fallbackContext: RetryFallbackResolutionContext = {
+						chains:
+							roleKey !== undefined && roleChain !== undefined ? { ...chains, [roleKey]: roleChain } : chains,
+						getModelRole: role => (role === roleKey ? primarySelector : settings.getModelRole(role)),
+						modelLookup: modelRegistry,
+					};
+					const chainKey = resolveRetryFallbackChainKey(
+						fallbackContext,
+						primarySelector,
+						primaryModel,
+						roleKey !== undefined && roleChain !== undefined ? roleKey : undefined,
+					);
+					const candidates = chainKey
+						? findRetryFallbackCandidates(fallbackContext, chainKey, primarySelector, primaryModel, {
+								allowMissingPrimary: true,
+							})
+						: [];
+					const retryFallback: InitialRetryFallbackState | undefined =
+						chainKey && chainKey !== syntheticStartupRoleKey
+							? {
+									role: chainKey,
+									originalSelector: primarySelector,
+									originalThinkingLevel: primaryResolved.explicitThinkingLevel
+										? primaryResolved.thinkingLevel
+										: undefined,
+								}
+							: undefined;
+					walkModelPatterns = [
+						expandedModelPatterns[primaryIndex],
+						...candidates.map(candidate => ({ pattern: candidate.raw, retryFallback })),
+					];
+				}
+			}
+			for (let patternIndex = 0; patternIndex < walkModelPatterns.length; patternIndex += 1) {
+				const { pattern, retryFallback } = walkModelPatterns[patternIndex];
 				const primary = parseModelPattern(pattern, resolutionModels, matchPreferences);
 				if (!primary.model || (retryFallback && !hasModelAuth(primary.model))) continue;
+				// A usage fallback walk skips candidates the child's blocked routes reject; an
+				// unwalked primary still fails loudly on its route guard below.
+				if (usageFallbackTriggered && !childModelAllowed(primary.model)) continue;
 				let hasUsageFallbackCandidate = false;
 				for (
 					let candidateIndex = patternIndex + 1;
-					candidateIndex < expandedModelPatterns.length;
+					candidateIndex < walkModelPatterns.length;
 					candidateIndex += 1
 				) {
 					const candidate = parseModelPattern(
-						expandedModelPatterns[candidateIndex].pattern,
+						walkModelPatterns[candidateIndex].pattern,
 						resolutionModels,
 						matchPreferences,
 					);
-					if (candidate.model && hasModelAuth(candidate.model)) {
+					if (candidate.model && hasModelAuth(candidate.model) && childModelAllowed(candidate.model)) {
 						hasUsageFallbackCandidate = true;
 						break;
 					}
@@ -3864,15 +4009,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const modelFallbackEnabled = cfgRetryModelFallback.get(settings);
 				if (
 					((modelFallbackEnabled && (hasUsageFallbackCandidate || usageFallbackTriggered)) ||
-						usageReservePolicy === "fail-closed") &&
-					cfgRetryUsageAwareFallback.get(settings)
+						usageReservePolicy === "fail-closed" ||
+						subagentQuotaHandback) &&
+					usageAwareFallbackEnabled
 				) {
 					let usageHealth: ModelUsageHealth | undefined;
 					try {
 						usageHealth = await modelRegistry.authStorage.health.model(primary.model.provider, {
 							modelId: primary.model.id,
+							sessionId: providerSessionId,
 							baseUrl: primary.model.baseUrl,
-							reserveFraction: cfgRetryUsageReservePct.get(settings) / 100,
+							reserveFraction: usageReservePct / 100,
 						});
 					} catch (error) {
 						logger.debug("Usage-aware model preflight failed open", {
@@ -3883,40 +4030,50 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					if (usageHealth?.state === "depleted") {
 						if (usageReservePolicy === "fail-closed") {
-							throw new Error(
-								`Usage depleted for ${primary.model.provider}/${primary.model.id}; reserve policy is fail-closed.`,
-							);
+							const message = `Usage depleted for ${primary.model.provider}/${primary.model.id}; reserve policy is fail-closed.`;
+							// Subagent quota hand-back survives fail-closed: the parent still finishes the work.
+							if (subagentQuotaHandback) {
+								throw new UsagePreflightBlockedError(`${message} ${SUBAGENT_QUOTA_HANDBACK_DIRECTIVE}`);
+							}
+							throw new Error(message);
 						}
-						if (modelFallbackEnabled) {
+						if (modelFallbackEnabled || subagentQuotaHandback) {
+							const from = formatModelSelectorValue(
+								formatModelStringWithRouting(primary.model),
+								primary.thinkingLevel,
+							);
+							const reason = describeUsageFallback(usageHealth, usageReservePct);
 							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
+							usageFallbackReason ??= { from, reason };
+							usageQuotaExhausted.push(`${from}: ${reason}`);
+							// Without model fallback a subagent hands back on its first exhausted model.
+							if (!modelFallbackEnabled) break;
 							continue;
 						}
 					}
 					if (usageHealth?.state === "reserve") {
 						if (usageReservePolicy === "fail-closed") {
-							throw new Error(
-								`Usage reserve reached for ${primary.model.provider}/${primary.model.id}; reserve policy is fail-closed.`,
-							);
+							const message = `Usage reserve reached for ${primary.model.provider}/${primary.model.id}; reserve policy is fail-closed.`;
+							if (subagentQuotaHandback) {
+								throw new UsagePreflightBlockedError(`${message} ${SUBAGENT_QUOTA_HANDBACK_DIRECTIVE}`);
+							}
+							throw new Error(message);
 						}
 						if (
-							modelFallbackEnabled &&
-							(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation))
+							subagentQuotaHandback ||
+							(modelFallbackEnabled &&
+								(usageReservePolicy === "auto" || (!options.hasUI && !options.deferUsageReserveConfirmation)))
 						) {
+							const from = formatModelSelectorValue(
+								formatModelStringWithRouting(primary.model),
+								primary.thinkingLevel,
+							);
+							const reason = describeUsageFallback(usageHealth, usageReservePct);
 							usageFallbackTriggered = true;
-							usageFallbackReason ??= {
-								from: formatModelSelectorValue(
-									formatModelStringWithRouting(primary.model),
-									primary.thinkingLevel,
-								),
-								reason: describeUsageFallback(usageHealth, cfgRetryUsageReservePct.get(settings)),
-							};
+							usageFallbackReason ??= { from, reason };
+							usageQuotaExhausted.push(`${from}: ${reason}`);
+							// Without model fallback a subagent hands back on its first exhausted model.
+							if (!modelFallbackEnabled) break;
 							continue;
 						}
 					}
@@ -3952,36 +4109,50 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 				}
 				if (!authFallbackUsed && options.modelPatternFallbackRole) {
-					const primarySelector = formatModelSelectorValue(
-						formatModelStringWithRouting(primary.model),
-						primary.thinkingLevel,
-					);
-					const seenSelectors = new Set<string>([primarySelector]);
-					const fallbackSelectors: string[] = [];
-					for (const fallbackEntry of expandedModelPatterns.slice(patternIndex + 1)) {
-						const fallback = parseModelPattern(fallbackEntry.pattern, resolutionModels, matchPreferences);
-						if (!fallback.model) continue;
-						const fallbackSelector = formatModelSelectorValue(
-							formatModelStringWithRouting(fallback.model),
-							fallback.thinkingLevel,
-						);
-						if (seenSelectors.has(fallbackSelector)) continue;
-						seenSelectors.add(fallbackSelector);
-						fallbackSelectors.push(fallbackSelector);
-					}
-					if (fallbackSelectors.length === 0) {
-						for (const selector of options.modelPatternDefaultFallbackChain ?? []) {
-							if (typeof selector !== "string" || seenSelectors.has(selector)) continue;
-							seenSelectors.add(selector);
-							fallbackSelectors.push(selector);
+					// Keep the resolved primary and its explicit/seeded fallback list on the
+					// installed subagent role so a startup hop (including onto a model-keyed
+					// chain) still restores the primary and preserves its role chain.
+					if (preservedFallbackRole) {
+						const { primarySelector, fallbackSelectors, allowEmpty } = preservedFallbackRole;
+						if (fallbackSelectors.length > 0 || allowEmpty) {
+							installRetryFallbackRole(settings, options.modelPatternFallbackRole, {
+								primary: primarySelector,
+								chain: fallbackSelectors,
+							});
+							modelPatternRetryFallbackRole = options.modelPatternFallbackRole;
 						}
-					}
-					if (fallbackSelectors.length > 0 || options.modelPatternDefaultFallbackChain?.length === 0) {
-						installRetryFallbackRole(settings, options.modelPatternFallbackRole, {
-							primary: primarySelector,
-							chain: fallbackSelectors,
-						});
-						modelPatternRetryFallbackRole = options.modelPatternFallbackRole;
+					} else {
+						const primarySelector = formatModelSelectorValue(
+							formatModelStringWithRouting(primary.model),
+							primary.thinkingLevel,
+						);
+						const seenSelectors = new Set<string>([primarySelector]);
+						const fallbackSelectors: string[] = [];
+						for (const fallbackEntry of expandedModelPatterns.slice(patternIndex + 1)) {
+							const fallback = parseModelPattern(fallbackEntry.pattern, resolutionModels, matchPreferences);
+							if (!fallback.model) continue;
+							const fallbackSelector = formatModelSelectorValue(
+								formatModelStringWithRouting(fallback.model),
+								fallback.thinkingLevel,
+							);
+							if (seenSelectors.has(fallbackSelector)) continue;
+							seenSelectors.add(fallbackSelector);
+							fallbackSelectors.push(fallbackSelector);
+						}
+						if (fallbackSelectors.length === 0) {
+							for (const selector of options.modelPatternDefaultFallbackChain ?? []) {
+								if (typeof selector !== "string" || seenSelectors.has(selector)) continue;
+								seenSelectors.add(selector);
+								fallbackSelectors.push(selector);
+							}
+						}
+						if (fallbackSelectors.length > 0 || options.modelPatternDefaultFallbackChain?.length === 0) {
+							installRetryFallbackRole(settings, options.modelPatternFallbackRole, {
+								primary: primarySelector,
+								chain: fallbackSelectors,
+							});
+							modelPatternRetryFallbackRole = options.modelPatternFallbackRole;
+						}
 					}
 				}
 				model = selectedModel;
@@ -4001,6 +4172,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				void prewarmModelConnection(selectedModel);
 				break;
+			}
+			if (!model && usageFallbackTriggered && subagentQuotaHandback) {
+				throw new UsagePreflightBlockedError(
+					`all eligible subagent models reached the quota threshold or are depleted (${usageQuotaExhausted.join("; ")}). ${SUBAGENT_QUOTA_HANDBACK_DIRECTIVE}`,
+				);
 			}
 			if (!model) {
 				const requested =
@@ -6058,6 +6234,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			assertDispatchModel,
 			disableModelFallback: options.disableModelFallback,
+			blockWhenAllUsageFallbacksExhausted: isSubagentSession && isSubagentQuotaExhaustedHandbackEnabled(settings),
+			isSubagentSession,
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
 			prewalk,
