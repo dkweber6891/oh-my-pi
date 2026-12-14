@@ -4306,7 +4306,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.viewSession?.isStreaming) {
 			if (this.streaming) live.add(this.streaming.block);
 			for (const segment of this.#eventController.liveAssistantSegments()) live.add(segment.block);
-			for (const reply of this.#eventController.liveToolReplies()) live.add(reply.block);
 			for (const tool of this.pendingTools.values()) live.add(tool.block);
 		}
 		for (const block of this.#optimisticUserMessageBlocks) live.add(block);
