@@ -209,10 +209,10 @@ export const DEFAULT_RESERVE_TOKENS = 16384;
  * Ceiling on the default compaction trigger (`thresholdPercent`/`thresholdTokens`
  * unset). Every request re-reads the whole context from the prompt cache, so the
  * cost of a long cycle grows with absolute size, not with the window's share:
- * 1M-class windows (past ~812K, where 85% would land above this) compact here.
+ * wide windows (past ~412K, where 85% would land above this) compact here.
  * A configured percentage, fixed trigger, or model base is not capped.
  */
-export const DEFAULT_THRESHOLD_CEILING_TOKENS = 690_000;
+export const DEFAULT_THRESHOLD_CEILING_TOKENS = 350_000;
 
 /**
  * Hysteresis band under the compaction trigger. Maintenance counts as having

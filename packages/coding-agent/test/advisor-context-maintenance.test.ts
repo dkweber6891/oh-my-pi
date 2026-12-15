@@ -794,8 +794,8 @@ describe("AgentSession advisor context maintenance", () => {
 		advisor.setModel(opus46);
 		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([opus46]);
-		// Opus 4-6's 1M window thresholds at 690k and only the newest usage report
-		// anchors the estimate, so each anchor must clear 690k on its own.
+		// Opus 4-6's 1M window thresholds at 350k and only the newest usage report
+		// anchors the estimate, so each anchor must clear 350k on its own.
 		const seedOverflow = (base: number): void => {
 			for (let i = 0; i < 2; i++) {
 				const anchor = usageAnchor(advisorMock, base + i);
