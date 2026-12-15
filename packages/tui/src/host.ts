@@ -504,6 +504,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			backend.stop();
 		};
 		backend.start();
+		driver.setMouse(mouse, true);
 		return {
 			native: false,
 			hour12: undefined,
@@ -519,7 +520,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			presentNow: () => backend.presentPending(),
 			setMouse(tracking) {
 				mouse = tracking;
-				driver.setMouse(tracking, options.screen?.() === "fullscreen");
+				driver.setMouse(tracking, true);
 				if (tracking === "off") backend.clearHover();
 			},
 			scroll: by => backend.scroll(by),
@@ -533,13 +534,19 @@ export async function startHost(options: HostOptions): Promise<Host> {
 				try {
 					return await run();
 				} finally {
-					await driver.start();
-					// A fullscreen session that never wrote history has nothing to redraw on the normal
-					// screen (a reset would clear it at exit): its next frame paints the alternate screen whole.
-					const fullscreen = options.screen?.() === "fullscreen";
-					if (fullscreen) driver.setMouse(mouse, true);
-					if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
-					backend.start();
+					if (!stopped) {
+						await driver.start();
+						if (stopped) {
+							await driver.stop();
+						} else {
+							// A fullscreen session that never wrote history has nothing to redraw on the normal
+							// screen (a reset would clear it at exit): its next frame paints the alternate screen whole.
+							const fullscreen = options.screen?.() === "fullscreen";
+							if (!fullscreen || backend.wroteHistory) driver.resetDisplay();
+							backend.start();
+							driver.setMouse(mouse, true);
+						}
+					}
 				}
 			},
 			stop() {

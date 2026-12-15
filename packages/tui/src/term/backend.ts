@@ -597,7 +597,9 @@ export class TermBackend {
 			theme: options.theme,
 			clock: smooth => {
 				this.#scheduleTick(smooth === true);
-				return (options.clock ?? this.#clock)();
+				if (options.clock) return options.clock();
+				const now = this.#clock();
+				return this.#pointerFocused ? now : Date.now();
 			},
 			focus: options.surface.focused,
 			reduceMotion: options.reduceMotion ?? (() => false),
@@ -910,7 +912,7 @@ export class TermBackend {
 	}
 
 	#scheduleTick(smooth: boolean): void {
-		if (!this.#running || this.#options.clock) return;
+		if (!this.#running || this.#options.clock || !this.#pointerFocused) return;
 		const delay = smooth
 			? SMOOTH_TICK_MS
 			: Math.min(untrack(this.#env.spinnerInterval) || DEFAULT_SPINNER_INTERVAL_MS, DEFAULT_SPINNER_INTERVAL_MS);
@@ -1804,15 +1806,24 @@ export class TermBackend {
 		if (!this.#running && this.#options.screen?.() === "fullscreen") return;
 		if (event.type === "focus") {
 			// A focus-in can arrive over a page or during a live screen-mode switch.
+			const wasFocused = this.#pointerFocused;
 			this.#pointerFocused = event.focused;
-			if (!event.focused && this.#window) this.clearHover();
+			if (!event.focused) {
+				clearTimeout(this.#tick);
+				this.#tick = undefined;
+				if (this.#window) this.clearHover();
+			} else if (!wasFocused && this.#running && !this.#options.clock) {
+				this.#clock.set(Date.now());
+				this.requestRender();
+			}
 		} else if (
 			event.type === "mouse" &&
 			this.#window &&
 			(!this.#pointerFocused || this.#options.screen?.() !== "fullscreen")
 		)
 			return;
-		if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
+		if (this.#searchInput(event) || (intercept && this.#options.intercept?.(event))) return;
+		if (event.type !== "focus") this.#onInput(event);
 	}
 
 	#onInput(event: InputEvent): void {
