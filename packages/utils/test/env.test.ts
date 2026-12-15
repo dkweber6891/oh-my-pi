@@ -184,6 +184,151 @@ describe("filterChildShellEnv", () => {
 		expect(result).toEqual(["synthetic-mode-local-value", null, "production"]);
 	});
 
+	describe("live dotenv sources", () => {
+		const dotenvValues = {
+			OMP_DOTENV_PROBE_PROJECT: "project-file",
+			OMP_DOTENV_PROBE_AGENT: "agent-file",
+			OMP_DOTENV_PROBE_CONFIG: "config-file",
+			OMP_DOTENV_PROBE_HOME: "home-file",
+		};
+		const dotEnvWithAliases = {
+			...dotenvValues,
+			PI_DOTENV_PROBE_PROJECT: dotenvValues.OMP_DOTENV_PROBE_PROJECT,
+			PI_DOTENV_PROBE_AGENT: dotenvValues.OMP_DOTENV_PROBE_AGENT,
+			PI_DOTENV_PROBE_CONFIG: dotenvValues.OMP_DOTENV_PROBE_CONFIG,
+			PI_DOTENV_PROBE_HOME: dotenvValues.OMP_DOTENV_PROBE_HOME,
+		};
+		const shellProbeNames = [
+			"DOTENV_PROBE_SHELL",
+			"DOTENV_PROBE_EMPTY_SHELL",
+			"DOTENV_PROBE_EMPTY_PROJECT",
+			"DOTENV_PROBE_RUNTIME",
+		];
+		async function runProbe(script: string[], shellEnv: Record<string, string> = {}): Promise<unknown> {
+			const home = tempProject(`OMP_DOTENV_PROBE_HOME=${dotenvValues.OMP_DOTENV_PROBE_HOME}`);
+			const agentDir = path.join(home, "agent");
+			const cwd = path.join(home, "project");
+			await Bun.write(
+				path.join(cwd, ".env"),
+				`OMP_DOTENV_PROBE_PROJECT=${dotenvValues.OMP_DOTENV_PROBE_PROJECT}\nDOTENV_PROBE_EMPTY_PROJECT=""`,
+			);
+			await Bun.write(
+				path.join(agentDir, ".env"),
+				[
+					`OMP_DOTENV_PROBE_AGENT=${dotenvValues.OMP_DOTENV_PROBE_AGENT}`,
+					"DOTENV_PROBE_SHELL=shadowed-file-value",
+					'DOTENV_PROBE_EMPTY_SHELL=""',
+					'DOTENV_PROBE_EMPTY_PROJECT=""',
+					"DOTENV_PROBE_RUNTIME=before-override",
+				].join("\n"),
+			);
+			await Bun.write(
+				path.join(home, ".omp", ".env"),
+				[
+					`OMP_DOTENV_PROBE_CONFIG=${dotenvValues.OMP_DOTENV_PROBE_CONFIG}`,
+					"DOTENV_PROBE_EMPTY_SHELL=after-empty-shell",
+					"DOTENV_PROBE_EMPTY_PROJECT=after-empty-project",
+				].join("\n"),
+			);
+			return runFresh(evalArgs(...script), {
+				cwd,
+				env: {
+					HOME: home,
+					USERPROFILE: home,
+					PI_CODING_AGENT_DIR: agentDir,
+					OMP_PROFILE: undefined,
+					PI_PROFILE: undefined,
+					PI_CONFIG_DIR: undefined,
+					...Object.fromEntries(
+						[...Object.keys(dotEnvWithAliases), ...shellProbeNames].map(name => [name, undefined]),
+					),
+					...shellEnv,
+				},
+			});
+		}
+
+		it("keeps values from all four files in Bun.env but out of child shells, including mirrored PI_ names", async () => {
+			const result = await runProbe([
+				importEnv("filterChildShellEnv"),
+				`const names = ${JSON.stringify(Object.keys(dotEnvWithAliases))};`,
+				"const pick = env => Object.fromEntries(names.filter(name => Object.hasOwn(env, name)).map(name => [name, env[name]]));",
+				"const child = filterChildShellEnv(process.env, process.cwd());",
+				"process.stdout.write(JSON.stringify({ live: pick(Bun.env), child: pick(child) }));",
+			]);
+			expect(result).toEqual({ live: dotEnvWithAliases, child: {} });
+		});
+
+		it("preserves real shell exports and post-load overrides, but not values that replaced an empty project entry", async () => {
+			const result = await runProbe(
+				[
+					importEnv("filterChildShellEnv"),
+					`const names = ${JSON.stringify(shellProbeNames)};`,
+					"const pick = env => names.map(name => env[name] ?? null);",
+					"const before = pick(Bun.env);",
+					'process.env.DOTENV_PROBE_RUNTIME = "override";',
+					"const child = filterChildShellEnv(process.env, process.cwd());",
+					"process.stdout.write(JSON.stringify({ before, child: pick(child) }));",
+				],
+				{ DOTENV_PROBE_SHELL: "shell-export", DOTENV_PROBE_EMPTY_SHELL: "" },
+			);
+			expect(result).toEqual({
+				before: ["shell-export", "after-empty-shell", "after-empty-project", "before-override"],
+				child: ["shell-export", "", null, "override"],
+			});
+		});
+
+		it("collects values from all four files for redaction, including a value shadowed by the shell", async () => {
+			const values = await runProbe(
+				[
+					importEnv("getDotenvEnvValues"),
+					"process.stdout.write(JSON.stringify(getDotenvEnvValues(process.cwd())));",
+				],
+				{ DOTENV_PROBE_SHELL: "shell-export" },
+			);
+			expect(values).toEqual(expect.arrayContaining([...Object.values(dotenvValues), "shadowed-file-value"]));
+		});
+
+		it("does not filter caller-supplied envs using host agent, config or home dotenv values", async () => {
+			const synthetic = {
+				OMP_DOTENV_PROBE_AGENT: "from-caller",
+				PI_DOTENV_PROBE_AGENT: dotenvValues.OMP_DOTENV_PROBE_AGENT,
+				OMP_DOTENV_PROBE_CONFIG: dotenvValues.OMP_DOTENV_PROBE_CONFIG,
+				OMP_DOTENV_PROBE_HOME: dotenvValues.OMP_DOTENV_PROBE_HOME,
+			};
+			const result = await runProbe([
+				importEnv("filterChildShellEnv, getDotenvEnvValues"),
+				`const synthetic = ${JSON.stringify(synthetic)};`,
+				"const child = filterChildShellEnv(synthetic, process.cwd());",
+				"const values = getDotenvEnvValues(process.cwd(), synthetic);",
+				"process.stdout.write(JSON.stringify({ child, values: values.sort() }));",
+			]);
+			expect(result).toEqual({ child: synthetic, values: ["", "project-file"] });
+		});
+
+		it("strips ~/.env values even when launched from HOME and filtering against another project dir", async () => {
+			const home = tempProject("OMP_DOTENV_PROBE_HOME=home-file\nDOTENV_PROBE_SHELL=shadowed\n");
+			const otherProject = path.join(home, "other");
+			await fs.promises.mkdir(otherProject, { recursive: true });
+			const result = await runFresh(
+				evalArgs(
+					importEnv("filterChildShellEnv"),
+					`const child = filterChildShellEnv(process.env, ${JSON.stringify(otherProject)});`,
+					"process.stdout.write(JSON.stringify({ live: Bun.env.OMP_DOTENV_PROBE_HOME ?? null, homeChild: child.OMP_DOTENV_PROBE_HOME ?? null, shellChild: child.DOTENV_PROBE_SHELL ?? null }));",
+				),
+				{
+					cwd: home,
+					env: {
+						HOME: home,
+						USERPROFILE: home,
+						OMP_DOTENV_PROBE_HOME: undefined,
+						DOTENV_PROBE_SHELL: "from-shell",
+					},
+				},
+			);
+			expect(result).toEqual({ live: "home-file", homeChild: null, shellChild: "from-shell" });
+		});
+	});
+
 	it.skipIf(onWindows)("keeps filtering after the process working directory is deleted", async () => {
 		const child = await runFresh(
 			evalArgs(

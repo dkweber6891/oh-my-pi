@@ -20,6 +20,7 @@ import { daemonClient } from "../../daemon/client";
 import type { UnitPolicy, UnitSnapshot } from "../../daemon/daemon-types";
 import { canonicalProjectDir } from "../../daemon/paths";
 import { type DaemonClient, type OpenRequest, type OpenResult, projectScope } from "../../daemon/protocol";
+import { CONNECTION_URL_PASSWORD_RE, SECRET_ENV_PATTERNS } from "../../secrets/patterns";
 import { workerEnvFromParent } from "../../subprocess/worker-client";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import { findProfileLockOwner, probeCdpStatus } from "./attach";
@@ -92,6 +93,18 @@ export function isSharedBrowserUnit(unit: UnitSnapshot): boolean {
 	);
 }
 
+const PROXY_ENV_NAME_RE = /^(?:HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|FTP_PROXY)$/i;
+
+/** The daemon persists Chromium's spawn environment; omit unrelated credentials but retain proxy settings. */
+export function sharedBrowserEnv(base: Record<string, string> = workerEnvFromParent()): Record<string, string> {
+	return Object.fromEntries(
+		Object.entries(base).filter(
+			([key, value]) =>
+				!SECRET_ENV_PATTERNS.test(key) && (PROXY_ENV_NAME_RE.test(key) || !CONNECTION_URL_PASSWORD_RE.test(value)),
+		),
+	);
+}
+
 /** Stable per-project profile, reused across launches. */
 function sharedBrowserProfileDir(projectDir: string, name: string): string {
 	return path.join(getDaemonRuntimeDir(projectDir), `${name}.profile`);
@@ -149,7 +162,7 @@ export async function ensureSharedBrowser(opts: {
 		proc: {
 			application: launch.executablePath,
 			args: launch.args,
-			env: workerEnvFromParent(),
+			env: sharedBrowserEnv(),
 			cwd: projectDir,
 			pty: false,
 			ready: { log: READY_LOG_PATTERN, timeoutMs: READY_TIMEOUT_MS },

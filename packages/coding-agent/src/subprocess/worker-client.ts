@@ -5,6 +5,7 @@ import {
 	$env,
 	$which,
 	directoryIsEnterableSync,
+	filterChildShellEnv,
 	getSafeProjectCwd,
 	isBunTestRuntime,
 	isCompiledBinary,
@@ -16,7 +17,7 @@ import {
 	WhichCachePolicy,
 	workerHostEntry,
 } from "@oh-my-pi/pi-utils";
-import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
+import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
 import type { Subprocess } from "bun";
 import { restartLauncherArgv0 } from "../cli/restart-supervisor";
 
@@ -226,20 +227,12 @@ export function resolveWorkerSpawnCmd(workerArg: string, options?: { sameBuild?:
 }
 
 /**
- * Snapshot the parent environment for the child. `process.env` carries
- * `undefined` slots that `Bun.spawn` rejects, so filter them out; an optional
- * `overlay` (e.g. the tiny-model device/dtype vars) wins over inherited keys.
+ * Snapshot the parent environment through {@link filterChildShellEnv} to exclude
+ * dotenv-loaded variables and inherited Git repo-location overrides (#11082).
+ * Apply explicit `overlay` entries afterward, even for keys that were stripped.
  */
 export function workerEnvFromParent(overlay?: Record<string, string>): Record<string, string> {
-	const base = $env as Record<string, string | undefined>;
-	const merged: Record<string, string> = {};
-	for (const key in base) {
-		const value = base[key];
-		if (typeof value === "string") merged[key] = value;
-	}
-	// Inherited repo-location overrides must not reach a worker or the PTY
-	// daemons it hosts (issue #11082); an explicit overlay still wins below.
-	stripGitRepoLocationEnv(merged);
+	const merged = filterChildShellEnv($env, getDotenvProjectDir());
 	if (overlay) {
 		for (const key in overlay) merged[key] = overlay[key];
 	}

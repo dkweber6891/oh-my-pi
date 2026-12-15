@@ -1,10 +1,76 @@
 import { describe, expect, it, test } from "bun:test";
-import { nativeLibraryPathOverlay, workerEnvFromParent } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgProvidersTinyModelDevice } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { nativeLibraryPathOverlay, workerEnvFromParent } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
 import { tinyWorkerEnvOverlay } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 
 describe("workerEnvFromParent", () => {
+	it("keeps project, agent, config, and home dotenv secrets out of the worker unless explicitly overlaid", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-worker-env-"));
+		const cwd = path.join(root, "project");
+		const home = path.join(root, "home");
+		const agentDir = path.join(home, "agent");
+		try {
+			await Bun.write(
+				path.join(cwd, ".env"),
+				"WORKER_DOTENV_SECRET=from-project-dotenv\nWORKER_SHELL_EXPORT=from-project-dotenv\n",
+			);
+			await Bun.write(path.join(agentDir, ".env"), "WORKER_AGENT_SECRET=from-agent-dotenv\n");
+			await Bun.write(path.join(home, ".omp", ".env"), "WORKER_CONFIG_SECRET=from-config-dotenv\n");
+			await Bun.write(path.join(home, ".env"), "WORKER_HOME_SECRET=from-home-dotenv\n");
+			const workerClient = path.resolve(import.meta.dir, "../src/subprocess/worker-client.ts");
+			const script = `
+				import { workerEnvFromParent } from ${JSON.stringify(workerClient)};
+				const worker = workerEnvFromParent();
+				const overlaid = workerEnvFromParent({ WORKER_DOTENV_SECRET: "from-overlay" });
+				process.stdout.write(JSON.stringify({
+					parentSecrets: [
+						process.env.WORKER_DOTENV_SECRET,
+						process.env.WORKER_AGENT_SECRET,
+						process.env.WORKER_CONFIG_SECRET,
+						process.env.WORKER_HOME_SECRET,
+					],
+					workerSecrets: [
+						worker.WORKER_DOTENV_SECRET ?? null,
+						worker.WORKER_AGENT_SECRET ?? null,
+						worker.WORKER_CONFIG_SECRET ?? null,
+						worker.WORKER_HOME_SECRET ?? null,
+					],
+					shellExport: worker.WORKER_SHELL_EXPORT,
+					overlaidSecret: overlaid.WORKER_DOTENV_SECRET,
+				}));
+			`;
+			const proc = Bun.spawn([process.execPath, "--no-install", "--eval", script], {
+				cwd,
+				env: {
+					HOME: home,
+					USERPROFILE: home,
+					PI_CODING_AGENT_DIR: agentDir,
+					WORKER_SHELL_EXPORT: "from-shell",
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+				proc.exited,
+			]);
+			expect(exitCode, stderr).toBe(0);
+			expect(JSON.parse(stdout)).toEqual({
+				parentSecrets: ["from-project-dotenv", "from-agent-dotenv", "from-config-dotenv", "from-home-dotenv"],
+				workerSecrets: [null, null, null, null],
+				shellExport: "from-shell",
+				overlaidSecret: "from-overlay",
+			});
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("drops inherited git repo-location overrides but keeps an explicit overlay", () => {
 		// Managed PTY daemons spawn from this snapshot; an inherited GIT_DIR targets the wrong worktree (#11082).
 		const previous = process.env.GIT_DIR;

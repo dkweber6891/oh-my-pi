@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import { getAgentDir, getConfigRootDir, getProjectDir, normalizePathForComparison, refreshDirsFromEnv } from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
 import { isBunTestRuntime } from "./test-runtime";
 
@@ -135,6 +135,7 @@ function readLaunchEnv(): ReadonlyMap<string, string> | undefined {
 
 const launchEnvValues = readLaunchEnv();
 const projectEnvNamesLoadedByOmp = new Set<string>();
+const ompDotenvLoadedByOmp = new Map<string, { prior: string | undefined; loaded: string }>();
 
 function expandDotenvValues(values: Record<string, string>, env: Record<string, string>): Record<string, string> {
 	const expanded: Record<string, string> = {};
@@ -157,7 +158,8 @@ function filterChildShellEnvInternal(
 	cwd: string,
 	onDotenvValue?: (value: string) => void,
 ): Record<string, string> {
-	const runtimeLaunchEnvValues = env === Bun.env || env === process.env ? launchEnvValues : undefined;
+	const isLiveEnv = env === Bun.env || env === process.env;
+	const runtimeLaunchEnvValues = isLiveEnv ? launchEnvValues : undefined;
 	const result = filterProcessEnv(env);
 	const projectEnv = parseEnvFile(path.join(cwd, ".env"));
 	const launchNodeEnv = runtimeLaunchEnvValues ? runtimeLaunchEnvValues.get("NODE_ENV") : env.NODE_ENV;
@@ -197,6 +199,21 @@ function filterChildShellEnvInternal(
 		// or not this process loaded it (a `--cwd` launch never did).
 		for (const key in allLaunchEnv) onDotenvValue(allLaunchEnv[key]!);
 		for (const key in expandedLaunchEnv) onDotenvValue(expandedLaunchEnv[key]!);
+	}
+	if (isLiveEnv) {
+		if (onDotenvValue) {
+			for (const file of [agentEnv, piEnv, homeEnv]) {
+				for (const value of Object.values(file)) onDotenvValue(value);
+			}
+		}
+		// Restore any previous value before filtering project dotenv, which may
+		// itself have supplied the empty value overwritten by an OMP dotenv file.
+		for (const [key, { prior, loaded }] of ompDotenvLoadedByOmp) {
+			if (result[key] !== loaded) continue;
+			onDotenvValue?.(loaded);
+			if (prior !== undefined) result[key] = prior;
+			else delete result[key];
+		}
 	}
 	for (const key in allLaunchEnv) {
 		const launchValue = runtimeLaunchEnvValues?.get(key);
@@ -241,7 +258,7 @@ function filterChildShellEnvInternal(
 	return result;
 }
 
-/** Filters process env for child shells without launch-cwd dotenv values. */
+/** Filters process env for child shells without project or OMP dotenv values. */
 export function filterChildShellEnv(
 	env: Record<string, string | undefined>,
 	cwd: string = getProjectDir(),
@@ -249,7 +266,7 @@ export function filterChildShellEnv(
 	return filterChildShellEnvInternal(env, cwd);
 }
 
-/** Return every value defined by `cwd`'s dotenv files, plus environment values that came from them. */
+/** Return project dotenv values and, for the live environment, values from OMP's own dotenv files. */
 export function getDotenvEnvValues(
 	cwd: string = getProjectDir(),
 	env: Record<string, string | undefined> = process.env,
@@ -385,8 +402,51 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 		if (isMacosMallocStackLoggingEnvName(key)) continue;
 		if (file !== projectEnv && claimOmpOtelEnvFileEntry(key, file[key])) continue;
 		if (!Bun.env[key]) {
-			Bun.env[key] = file[key];
-			if (file === projectEnv) projectEnvNamesLoadedByOmp.add(key);
+			const loaded = file[key];
+			if (file === projectEnv) {
+				projectEnvNamesLoadedByOmp.add(key);
+			} else {
+				const entry = ompDotenvLoadedByOmp.get(key);
+				if (entry) {
+					entry.loaded = loaded;
+				} else {
+					const prior = launchEnvValues
+						? launchEnvValues.get(key)
+						: !projectEnvNamesLoadedByOmp.has(key) && Object.hasOwn(Bun.env, key)
+							? Bun.env[key]
+							: undefined;
+					ompDotenvLoadedByOmp.set(key, { prior, loaded });
+				}
+			}
+			Bun.env[key] = loaded;
+		}
+	}
+}
+
+// When OMP launches from HOME, Bun autoloads `~/.env` before this module runs (or
+// `projectEnv` above populates it) and `dotenv-pin` lazily pins a later project
+// cwd. Record those `~/.env` entries so child-env filtering strips them even
+// after switching away from HOME.
+if (homeDir && normalizePathForComparison(launchProjectDir) === normalizePathForComparison(homeDir)) {
+	const expandedHomeEnv = expandDotenvValues(homeEnv, filterProcessEnv(Bun.env));
+	for (const key in homeEnv) {
+		if (ompDotenvLoadedByOmp.has(key) || isMacosMallocStackLoggingEnvName(key)) continue;
+		const current = Bun.env[key];
+		if (current === undefined) continue;
+		const launchValue = launchEnvValues?.get(key);
+		if (launchValue !== undefined) {
+			if (current !== launchValue && (current === homeEnv[key] || current === expandedHomeEnv[key])) {
+				ompDotenvLoadedByOmp.set(key, { prior: launchValue, loaded: current });
+			}
+			continue;
+		}
+		if (
+			launchEnvValues ||
+			projectEnvNamesLoadedByOmp.has(key) ||
+			current === homeEnv[key] ||
+			current === expandedHomeEnv[key]
+		) {
+			ompDotenvLoadedByOmp.set(key, { prior: undefined, loaded: current });
 		}
 	}
 }
