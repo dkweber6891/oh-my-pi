@@ -188,7 +188,6 @@ export async function askImageQuestion(
 				],
 			},
 			{
-				disableServerSideFallback: session.assertModelRoute ? true : undefined,
 				apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
 				signal: effectiveSignal,
 				reasoning,

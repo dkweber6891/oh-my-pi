@@ -99,9 +99,7 @@ export function parseCodexAuthFile(value: unknown): SourcedOAuthCredential | nul
 
 	const accessAuth = isRecord(accessClaims?.[CODEX_AUTH_CLAIM]) ? accessClaims[CODEX_AUTH_CLAIM] : undefined;
 	const idAuth = isRecord(idClaims?.[CODEX_AUTH_CLAIM]) ? idClaims[CODEX_AUTH_CLAIM] : undefined;
-	const accessProfile = isRecord(accessClaims?.[CODEX_PROFILE_CLAIM])
-		? accessClaims[CODEX_PROFILE_CLAIM]
-		: undefined;
+	const accessProfile = isRecord(accessClaims?.[CODEX_PROFILE_CLAIM]) ? accessClaims[CODEX_PROFILE_CLAIM] : undefined;
 	const idProfile = isRecord(idClaims?.[CODEX_PROFILE_CLAIM]) ? idClaims[CODEX_PROFILE_CLAIM] : undefined;
 
 	const accountId =

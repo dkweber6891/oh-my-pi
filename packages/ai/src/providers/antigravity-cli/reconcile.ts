@@ -14,7 +14,6 @@ import type {
 	UserMessage,
 } from "../../types";
 import { flattenFallbackMediaBlocks } from "../vision-guard";
-import type { CheckpointEntry } from "./conversation-store";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
@@ -46,15 +45,6 @@ export interface Ledger {
 /** New user-side input for agy. */
 export type InputMessage = UserMessage | DeveloperMessage;
 
-/** Optional checkpoint-entry lookup for verifying locally elided prefixes when restoring a checkpoint. */
-export interface PlanTurnOptions {
-	checkpointEntries?: (
-		conversationId: string,
-		checkpoint: AntigravityCliCheckpoint,
-		digest: string,
-	) => readonly LedgerEntry[] | undefined;
-}
-
 export type TurnPlan =
 	| { kind: "resume"; toolResult?: ToolResultMessage; input: InputMessage[] }
 	| {
@@ -67,11 +57,7 @@ export type TurnPlan =
 	| { kind: "fresh"; replay: Message[] };
 
 /** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
-export function planTurn(
-	messages: readonly Message[],
-	ledger: Ledger | undefined,
-	options?: PlanTurnOptions,
-): TurnPlan {
+export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
 	if (
 		ledger &&
 		messages.length > ledger.entries.length &&
@@ -95,12 +81,7 @@ export function planTurn(
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
-		const prefix = messages.slice(0, index + 1);
-		if (transcriptDigest(prefix) !== payload.digest) {
-			const recorded = options?.checkpointEntries?.(payload.conversationId, payload.checkpoint, payload.digest);
-			if (!recorded || recorded.length !== prefix.length || !recorded.every((entry, i) => holds(entry, prefix[i]!)))
-				continue;
-		}
+		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
 		return {
 			kind: "restore",
 			conversationId: payload.conversationId,
@@ -112,15 +93,15 @@ export function planTurn(
 	return { kind: "fresh", replay: [...messages] };
 }
 
-/** Compact persisted projection of `messages` for elision-tolerant checkpoint restoration. */
-export function checkpointEntries(messages: readonly Message[]): CheckpointEntry[] {
-	return messages.map(message => ({
-		digest: transcriptDigest([message]),
-		role: message.role,
-		...(message.role === "toolResult"
-			? { toolResult: { id: message.toolCallId, name: message.toolName, isError: message.isError } }
-			: {}),
-	}));
+/** The agy conversation the newest Antigravity CLI step ran in. */
+export function latestConversationId(messages: readonly Message[]): string | undefined {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role === "assistant" && message.providerPayload?.type === "antigravityCli") {
+			return message.providerPayload.conversationId;
+		}
+	}
+	return undefined;
 }
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
