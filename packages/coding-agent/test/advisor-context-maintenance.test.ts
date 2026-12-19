@@ -596,8 +596,11 @@ describe("AgentSession advisor context maintenance", () => {
 
 			expect(advisor.state.model.id).toBe(compatible ? target.id : active.id);
 			expectNativeReplay(responsesWire(advisor.state.model, advisorMock.calls[0].context));
-			expect(compactionRequests).toHaveLength(compatible ? 0 : 1);
-			if (!compatible) expect(count(compactionRequests[0], "advisor-native-state")).toBe(1);
+			// The seeded ~371K context still exceeds the 350K default ceiling after promotion to a 1M
+			// window, so every policy with remote compaction compacts once, carrying the native state.
+			const remoteCompacts = policy !== "remote-disabled";
+			expect(compactionRequests).toHaveLength(remoteCompacts ? 1 : 0);
+			if (remoteCompacts) expect(count(compactionRequests[0], "advisor-native-state")).toBe(1);
 		},
 	);
 
