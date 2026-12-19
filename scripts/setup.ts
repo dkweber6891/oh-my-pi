@@ -32,30 +32,55 @@ interface Step {
 	cwd?: string;
 }
 
+/** Bun's global bin dir: `bun pm -g bin`, then `${BUN_INSTALL:-$HOME/.bun}/bin`. */
+function resolveGlobalBin(): string {
+	try {
+		const out = Bun.spawnSync(["bun", "pm", "-g", "bin"], { stdout: "pipe", stderr: "ignore" });
+		if (out.exitCode === 0) {
+			const globalBin = Buffer.from(out.stdout).toString().trim();
+			if (globalBin) return globalBin;
+		}
+	} catch {
+		// fall through to the default below
+	}
+	return path.join(process.env.BUN_INSTALL ?? path.join(os.homedir(), ".bun"), "bin");
+}
+
+const launcherPath = path.join(repoRoot, "packages", "coding-agent", "scripts", "omp");
+
+/**
+ * `bun link` fails with EEXIST when the global `omp` bin is not its own shim — which is exactly
+ * what the later `link omp` step leaves behind. Drop the launcher symlink from a previous setup
+ * so re-runs succeed; `link omp` recreates it. Anything else at that path is left untouched.
+ */
+function releaseLauncherLink(): void {
+	const linkPath = path.join(resolveGlobalBin(), "omp");
+	let resolved: string;
+	try {
+		if (!fs.lstatSync(linkPath).isSymbolicLink()) return;
+		resolved = fs.realpathSync(linkPath);
+	} catch {
+		return;
+	}
+	if (resolved === fs.realpathSync(launcherPath)) fs.unlinkSync(linkPath);
+}
+
 /**
  * Native equivalent of `scripts/link-omp.sh` for Windows, where `sh` is
  * unavailable (issue #12483). Same semantics: verify the wrapper target,
- * resolve Bun's global bin dir (`bun pm -g bin`, then
- * `${BUN_INSTALL:-$HOME/.bun}/bin`), and link `omp` to it — symlink first,
+ * resolve Bun's global bin dir, and link `omp` to it — symlink first,
  * plain copy as a fallback when links need privileges the user lacks.
  * Returns a process-like exit code for the shared runner below.
  */
-function linkOmpWindows(repoRoot: string): number {
-	const target = path.join(repoRoot, "packages", "coding-agent", "scripts", "omp");
+function linkOmpWindows(): number {
+	const target = launcherPath;
 	try {
 		fs.accessSync(target, fs.constants.F_OK);
 	} catch {
 		console.error(`link-omp: target wrapper not found: ${target}`);
 		return 1;
 	}
-	let globalBin = "";
-	try {
-		const out = Bun.spawnSync(["bun", "pm", "-g", "bin"], { stdout: "pipe", stderr: "ignore" });
-		if (out.exitCode === 0) globalBin = Buffer.from(out.stdout).toString().trim();
-	} catch {
-		// fall through to the default below
-	}
-	if (!globalBin) globalBin = path.join(process.env.BUN_INSTALL ?? path.join(os.homedir(), ".bun"), "bin");
+	const globalBin = resolveGlobalBin();
 	const linkPath = path.join(globalBin, "omp");
 	try {
 		fs.mkdirSync(globalBin, { recursive: true });
@@ -90,13 +115,14 @@ const steps: Step[] = [
 for (const step of steps) {
 	console.log(`\n▶ ${step.label}`);
 	if (step.label === "link omp" && process.platform === "win32") {
-		const exitCode = linkOmpWindows(repoRoot);
+		const exitCode = linkOmpWindows();
 		if (exitCode !== 0) {
 			console.error(`\nsetup step "${step.label}" failed (exit ${exitCode})`);
 			process.exit(exitCode);
 		}
 		continue;
 	}
+	if (step.label === "coding-agent link") releaseLauncherLink();
 	const proc = Bun.spawn(step.cmd, {
 		cwd: step.cwd ?? repoRoot,
 		env: process.env,
